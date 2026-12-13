@@ -1,0 +1,477 @@
+
+name: build-image
+
+on:
+  release:
+    types: [published]
+
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag containing xnu-kernel.zip'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  IPSW_DEVICE: 'iPhone10,3'
+  IPSW_VERSION: '16.7'
+
+jobs:
+  build-image:
+    runs-on: macos-15
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ==========================================
+      # 1. Resolve Release tag
+      # ==========================================
+
+      - name: Resolve release
+        id: release
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag_name }}
+        run: |
+          set -e
+
+          if [ -z "$TAG" ]; then
+            echo "::error::Release tag is empty"
+            exit 1
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          echo "================================"
+          echo "VINCE IMAGE BUILD"
+          echo "Release: $TAG"
+          echo "================================"
+
+      # ==========================================
+      # 2. Download xnu-kernel.zip
+      # ==========================================
+
+      - name: Download XNU kernel archive
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -e
+
+          mkdir -p out
+
+          echo "Downloading xnu-kernel.zip from release: $TAG"
+
+          # Download ONLY xnu-kernel.zip.
+          # xnu-buildtree.zip is intentionally ignored.
+
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "xnu-kernel.zip" \
+            --dir out/ \
+            --clobber
+
+          test -s out/xnu-kernel.zip
+
+          echo "Downloaded archive:"
+          ls -lh out/xnu-kernel.zip
+
+          # ======================================
+          # Extract kernel archive
+          # ======================================
+
+          mkdir -p out/kernel
+
+          unzip -o out/xnu-kernel.zip -d out/kernel/
+
+          echo "Archive contents:"
+          find out/kernel -type f -print
+
+          # Find actual compiled kernel.
+
+          KERNEL_PATH=$(find out/kernel \
+            -type f \
+            -name 'kernel.development.sweet' \
+            -print -quit)
+
+          if [ -z "$KERNEL_PATH" ]; then
+            echo "::error::kernel.development.sweet not found in xnu-kernel.zip"
+            exit 1
+          fi
+
+          if [ ! -s "$KERNEL_PATH" ]; then
+            echo "::error::Kernel is empty"
+            exit 1
+          fi
+
+          KERNEL_PATH="$GITHUB_WORKSPACE/$KERNEL_PATH"
+
+          echo "KERNEL_PATH=$KERNEL_PATH" >> "$GITHUB_ENV"
+
+          echo "Selected kernel:"
+          ls -lh "$KERNEL_PATH"
+
+      # ==========================================
+      # 3. Install dependencies
+      # ==========================================
+
+      - name: Install dependencies
+        run: |
+          set -e
+
+          brew install blacktop/tap/ipsw rsync
+
+          git clone --depth 1 \
+            https://github.com/anestisb/android-simg2img.git \
+            /tmp/simg2img
+
+          make -C /tmp/simg2img img2simg simg2img
+
+          sudo install -m755 \
+            /tmp/simg2img/img2simg \
+            /tmp/simg2img/simg2img \
+            /usr/local/bin/
+
+          ipsw version
+
+      # ==========================================
+      # 4. Cache IPSW
+      # ==========================================
+
+      - name: Cache IPSW
+        id: ipsw-cache
+        uses: actions/cache@v4
+        with:
+          path: research/ipsw-x
+          key: ipsw-${{ env.IPSW_DEVICE }}-${{ env.IPSW_VERSION }}
+
+      # ==========================================
+      # 5. Download and extract DeviceTree
+      # ==========================================
+
+      - name: Download and extract IPSW
+        run: |
+          set -e
+
+          mkdir -p research/ipsw-x
+
+          IPSW_FILE=$(find research/ipsw-x \
+            -maxdepth 1 \
+            -type f \
+            -name '*.ipsw' \
+            -print -quit)
+
+          if [ -z "$IPSW_FILE" ]; then
+            echo "IPSW cache miss. Downloading..."
+
+            ipsw download ipsw \
+              --device "$IPSW_DEVICE" \
+              --version "$IPSW_VERSION" \
+              -o research/ipsw-x/
+
+            IPSW_FILE=$(find research/ipsw-x \
+              -maxdepth 1 \
+              -type f \
+              -name '*.ipsw' \
+              -print -quit)
+          else
+            echo "Using cached IPSW:"
+            ls -lh "$IPSW_FILE"
+          fi
+
+          if [ -z "$IPSW_FILE" ] || [ ! -s "$IPSW_FILE" ]; then
+            echo "::error::IPSW is missing or empty"
+            exit 1
+          fi
+
+          # Remove previous extracted DeviceTree directory
+          # to prevent stale files from being selected.
+
+          rm -rf research/ipsw-x/adt
+
+          mkdir -p research/ipsw-x/adt
+
+          # Extract DeviceTree.
+
+          ipsw extract --dtree \
+            "$IPSW_FILE" \
+            -o research/ipsw-x/adt/
+
+          echo "Searching for DeviceTree.d22ap.im4p..."
+
+          # ipsw creates nested directories:
+          # adt/20H19__iPhone10,3_6/Firmware/all_flash/
+
+          DTREE_PATH=$(find research/ipsw-x/adt \
+            -type f \
+            -name 'DeviceTree.d22ap.im4p' \
+            -print -quit)
+
+          if [ -z "$DTREE_PATH" ]; then
+            echo "::error::DeviceTree.d22ap.im4p not found"
+
+            echo "Available DeviceTree files:"
+            find research/ipsw-x/adt \
+              -type f \
+              -name 'DeviceTree*.im4p' \
+              -print
+
+            exit 1
+          fi
+
+          echo "Found DeviceTree:"
+          echo "$DTREE_PATH"
+
+          test -s "$DTREE_PATH"
+
+          # Extract IM4P payload.
+
+          ipsw img4 im4p extract \
+            "$DTREE_PATH" \
+            -o research/ipsw-x/d22ap.adt
+
+          test -s research/ipsw-x/d22ap.adt
+
+          echo "DeviceTree successfully extracted:"
+          ls -lh research/ipsw-x/d22ap.adt
+
+      # ==========================================
+      # 6. Build Vince XNU boot image
+      # ==========================================
+
+      - name: Build vince-xnu.img
+        run: |
+          set -e
+
+          python3 vince/tools/vince_pack.py \
+            "$KERNEL_PATH" \
+            out/vince-xnu.img \
+            --cmdline "debug=0xc serial=3 cpus=8 keepsyms=1 rd=emmcroot0 emmcrw=1 rootrw=1 \
+            unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin \
+            launchd_unsecure_cache=1 wdt=-1" \
+            --native \
+            --quiet
+
+          test -s out/vince-xnu.img
+
+          echo "Boot image created:"
+          ls -lh out/vince-xnu.img
+
+      # ==========================================
+      # 7. Extract iOS DMGs
+      # ==========================================
+
+      - name: Extract DMGs from IPSW
+        run: |
+          set -e
+
+          mkdir -p ipsw-extract
+
+          IPSW_FILE=$(find research/ipsw-x \
+            -maxdepth 1 \
+            -type f \
+            -name '*.ipsw' \
+            -print -quit)
+
+          test -n "$IPSW_FILE"
+
+          ipsw extract --dmg \
+            "$IPSW_FILE" \
+            -o ipsw-extract/
+
+          echo "Extracted DMGs:"
+          ls -lh ipsw-extract/*.dmg
+
+          test -s ipsw-extract/OS.dmg
+          test -s ipsw-extract/SYSTEMOS.dmg
+          test -s ipsw-extract/APPOS.dmg
+
+      # ==========================================
+      # 8. Build iOS root filesystem
+      # ==========================================
+
+      - name: Build ios16-root.img
+        run: |
+          set -e
+
+          chmod +x tools/mkiosroot.sh
+
+          sudo -E bash tools/mkiosroot.sh \
+            ipsw-extract/OS.dmg \
+            ipsw-extract/SYSTEMOS.dmg \
+            ipsw-extract/APPOS.dmg \
+            ios16-root.img
+
+          test -s ios16-root.img
+
+          ls -lh ios16-root.img
+
+      # ==========================================
+      # 9. Apply sweet-root-tweaks
+      # ==========================================
+
+      - name: Apply sweet-root-tweaks
+        run: |
+          set -e
+
+          sudo fsck.hfsplus -fy ios16-root.img || true
+
+          ATTACH=$(hdiutil attach \
+            -nobrowse \
+            -readwrite \
+            ios16-root.img | tail -1)
+
+          DEV=$(echo "$ATTACH" | awk '{print $1}')
+
+          MNT=$(echo "$ATTACH" | awk '{
+            for(i=3;i<=NF;i++)
+              printf "%s%s",$i,(i<NF?" ":"")
+          }')
+
+          if [ -z "$MNT" ] || [ -z "$DEV" ]; then
+            echo "::error::Could not mount ios16-root.img"
+            exit 1
+          fi
+
+          echo "Mounted device: $DEV"
+          echo "Mount point: $MNT"
+
+          cleanup() {
+            sudo umount "$MNT" 2>/dev/null || true
+            hdiutil detach "$DEV" -force 2>/dev/null || true
+          }
+
+          trap cleanup EXIT
+
+          sudo python3 tools/sweet-root-tweaks.py "$MNT"
+
+          sudo umount "$MNT"
+          hdiutil detach "$DEV"
+
+          trap - EXIT
+
+      # ==========================================
+      # 10. Convert to sparse image
+      # ==========================================
+
+      - name: Convert to sparse image
+        run: |
+          set -e
+
+          img2simg \
+            ios16-root.img \
+            out/ios16-root.simg
+
+          test -s out/ios16-root.simg
+
+          echo "Sparse image created:"
+          ls -lh out/ios16-root.simg
+
+      # ==========================================
+      # 11. Generate SHA256 checksums
+      # ==========================================
+
+      - name: Generate SHA256SUMS
+        working-directory: out
+        run: |
+          set -e
+
+          shasum -a 256 \
+            vince-xnu.img \
+            ios16-root.simg \
+            > SHA256SUMS
+
+          cat SHA256SUMS
+
+      # ==========================================
+      # 12. Upload final image artifacts
+      # ==========================================
+
+      - name: Upload image artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: vince-images
+          path: |
+            out/vince-xnu.img
+            out/ios16-root.simg
+            out/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+      # ==========================================
+      # 13. Update Release notes
+      # ==========================================
+
+      - name: Update release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -e
+
+          NOTES=$(cat <<'EOF'
+          # Vince XNU Release
+
+          Experimental XNU port for Xiaomi Redmi 5 Plus (vince).
+
+          Based on iOS 16.7.
+
+          ## Images
+
+          - `vince-xnu.img` — XNU boot image.
+          - `ios16-root.simg` — iOS 16.7 sparse root filesystem.
+          - `SHA256SUMS` — SHA-256 checksums.
+
+          ## Flash and boot
+
+          ```bash
+          fastboot flash -S 512M userdata ios16-root.simg
+          fastboot boot vince-xnu.img
+          ```
+
+          ## Requirements
+
+          - Xiaomi Redmi 5 Plus (vince).
+          - Unlocked bootloader.
+          - Compatible fastboot environment.
+
+          ## Warning
+
+          Experimental development build.
+          Flash at your own risk.
+          EOF
+          )
+
+          gh release edit "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --notes "$NOTES"
+
+      # ==========================================
+      # 14. Upload final images to Release
+      # ==========================================
+
+      - name: Upload images to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -e
+
+          test -s out/vince-xnu.img
+          test -s out/ios16-root.simg
+          test -s out/SHA256SUMS
+
+          gh release upload "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            out/vince-xnu.img \
+            out/ios16-root.simg \
+            out/SHA256SUMS \
+            --clobber
+
+          echo "Final Release assets:"
+          gh release view "$TAG" \
+            --repo "$GITHUB_REPOSITORY"
