@@ -1,0 +1,230 @@
+name: xnu-release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Тег для релиза (например, v0.1.0)'
+        required: true
+      ipsw_url:
+        description: 'URL IPSW iPhone10,3 iOS 16.7 (пусто = взять с ipsw.me)'
+        required: false
+        default: ''
+
+concurrency:
+  group: xnu-release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DXB_REPO: https://github.com/blacktop/darwin-xnu-build
+  DXB_SHA: 663906528d1cd5ea8fde7de6f16de73db9511549
+  MACOS_VERSION: '13.5'
+  KERNEL_CONFIG: 'DEVELOPMENT'
+  MACHINE_CONFIG: 'SWEET'
+  TOPAZ_4K: "1"
+  VINCE: "1"
+  IPSW_DEVICE: 'iPhone10,3'
+  IPSW_VERSION: '16.7'
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_BASEDIR: ${{ github.workspace }}
+  CCACHE_COMPILERCHECK: content
+  CCACHE_SLOPPINESS: time_macros,include_file_mtime,include_file_ctime,file_macro,pch_defines
+  CCACHE_MAXSIZE: 3G
+  CCACHE_WRAP: ${{ github.workspace }}/ccache-bin
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 240
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # ---------- IPSW ----------
+      - name: Resolve IPSW URL
+        id: ipsw
+        run: |
+          if [ -n "${{ github.event.inputs.ipsw_url }}" ]; then
+            echo "url=${{ github.event.inputs.ipsw_url }}" >> "$GITHUB_OUTPUT"
+          else
+            URL=$(curl -fsSL "https://api.ipsw.me/v4/device/${IPSW_DEVICE}?type=ipsw" \
+                  | jq -r --arg v "$IPSW_VERSION" \
+                    '.firmwares[] | select(.version==$v) | .url' | head -1)
+            [ -n "$URL" ] || { echo "::error::IPSW ${IPSW_DEVICE} ${IPSW_VERSION} not found"; exit 1; }
+            echo "url=$URL" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cache IPSW
+        id: ipsw-cache
+        uses: actions/cache@v4
+        with:
+          path: research/ipsw-x/${IPSW_DEVICE}_${IPSW_VERSION}.ipsw
+          key: ipsw-${IPSW_DEVICE}-${IPSW_VERSION}
+
+      - name: Download IPSW
+        if: steps.ipsw-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p research/ipsw-x
+          curl -L --retry 3 -o "research/ipsw-x/${IPSW_DEVICE}_${IPSW_VERSION}.ipsw" \
+            "${{ steps.ipsw.outputs.url }}"
+          ls -lh research/ipsw-x/
+
+      - name: Extract d22ap.adt
+        run: |
+          python3 tools/mkadt.py \
+            "research/ipsw-x/${IPSW_DEVICE}_${IPSW_VERSION}.ipsw" \
+            research/ipsw-x/d22ap.adt
+          test -s research/ipsw-x/d22ap.adt
+          ls -lh research/ipsw-x/d22ap.adt
+
+      # ---------- KERNEL ----------
+      - name: Fetch build script
+        run: |
+          git init -q dxb
+          git -C dxb fetch -q --depth 1 "$DXB_REPO" "$DXB_SHA"
+          git -C dxb checkout -q FETCH_HEAD
+          cp xnu/patches/*.patch xnu/patches/*.sh dxb/patches/
+          sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="arm64" VALID_ARCHS="arm64" OTHER_CFLAGS="-mkernel -nostdinc -Wno-packed -mcpu=cortex-a53"/' dxb/build.sh
+          sed -i '' 's|export CC="$(xcrun -find clang)"|export CC="$CCACHE_WRAP/clang"|; s|export CXX="$(xcrun -find clang++)"|export CXX="$CCACHE_WRAP/clang++"|' dxb/build.sh
+
+      - name: Deps
+        run: |
+          brew install jq gum bash cmake ninja ccache rsync
+          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
+          sudo chmod +x /usr/local/bin/xcodes
+          XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+          mkdir -p "$CCACHE_WRAP"
+          for t in clang clang++; do
+            printf '#!/bin/sh\nexec ccache %s "$@"\n' "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
+            chmod +x "$CCACHE_WRAP/$t"
+          done
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-${{ hashFiles('xnu/patches/**', '.github/workflows/xnu-release.yml') }}
+          restore-keys: |
+            ccache-${{ env.MACHINE_CONFIG }}-${{ env.KERNEL_CONFIG }}-
+
+      - name: Build kernel
+        working-directory: dxb
+        env:
+          MAKEFLAGS: '-k'
+        run: |
+          ccache -z
+          bash build.sh
+          ccache -s
+
+      - name: Check vince patches
+        run: |
+          for f in makedefs/MakeInc.def pexpert/arm/pe_fiq.c osfmk/arm64/sweet_early.c osfmk/arm64/sleh.c iokit/Kernel/arm/SweetCPU.cpp pexpert/arm/pe_serial.c osfmk/arm64/start.s osfmk/arm64/arm_vm_init.c pexpert/pexpert/arm64/SWEET.h; do
+            if grep -q VINCE "dxb/xnu/$f"; then echo "ok   $f"; else echo "MISSING $f"; exit 1; fi
+          done
+
+      - name: Collect kernel
+        run: |
+          mkdir -p out
+          cp -R dxb/fakeroot/System/Library/Kernels/. out/ 2>/dev/null || true
+          ls -la out
+
+      # ---------- BOOT IMAGE ----------
+      - name: Build vince-xnu.img
+        run: |
+          python3 vince/tools/vince_pack.py \
+            out/kernel.development.sweet out/vince-xnu.img \
+            --cmdline "debug=0xc serial=3 cpus=8 keepsyms=1 rd=emmcroot0 emmcrw=1 rootrw=1 \
+                       unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin \
+                       launchd_unsecure_cache=1 wdt=-1" \
+            --native --quiet
+          ls -lh out/vince-xnu.img
+
+      # ---------- iOS ROOT ----------
+      - name: Install img2simg
+        run: |
+          git clone --depth 1 https://github.com/anestisb/android-simg2img.git /tmp/simg2img
+          make -C /tmp/simg2img img2simg simg2img
+          sudo install -m755 /tmp/simg2img/img2simg /tmp/simg2img/simg2img /usr/local/bin/
+          img2simg --help 2>&1 | head -2 || true
+
+      - name: Extract DMGs from IPSW
+        run: |
+          mkdir -p ipsw-extract
+          unzip -o "research/ipsw-x/${IPSW_DEVICE}_${IPSW_VERSION}.ipsw" '*.dmg' -d ipsw-extract/
+          ls -lhS ipsw-extract/*.dmg | head -10
+          # mkiosroot.sh ждёт имена OS.dmg / SYSTEMOS.dmg / APPOS.dmg.
+          # В IPSW они лежат под хэш-именами, поэтому симлинкуем/копируем
+          # три самых больших: OS (главный) -> OS.dmg, затем два cryptex-диска
+          # -> SYSTEMOS.dmg / APPOS.dmg. Порядок может отличаться — если
+          # mkiosroot.sh упадёт, скажет, какой файл ему нужен.
+          mapfile -t DMGS < <(ls -S ipsw-extract/*.dmg)
+          [ "${#DMGS[@]}" -ge 3 ] || { echo "::error::Ожидал ≥3 DMG в IPSW"; ls -la ipsw-extract; exit 1; }
+          cp "${DMGS[0]}" ipsw-extract/OS.dmg
+          cp "${DMGS[1]}" ipsw-extract/SYSTEMOS.dmg
+          cp "${DMGS[2]}" ipsw-extract/APPOS.dmg
+          ls -lh ipsw-extract/{OS,SYSTEMOS,APPOS}.dmg
+
+      - name: Build ios16-root.img
+        run: |
+          # На macOS APFS/HFS+ нативные — apfs-fuse не нужен.
+          # Скрипт расчитан на Linux, но если он использует hdiutil-совместимую
+          # логику (или detect-os) — пройдёт как есть. Если упадёт с "apfs-fuse:
+          # command not found" — либо патчим tools/mkiosroot.sh под hdiutil,
+          # либо см. примечание в ответе.
+          chmod +x tools/mkiosroot.sh
+          sudo -E bash tools/mkiosroot.sh \
+            ipsw-extract/OS.dmg ipsw-extract/SYSTEMOS.dmg ipsw-extract/APPOS.dmg \
+            ios16-root.img
+          ls -lh ios16-root.img
+
+      - name: Apply sweet-root-tweaks
+        run: |
+          # Монтируем, применяем твики, размонтируем.
+          sudo fsck.hfsplus -fy ios16-root.img || true
+          ATTACH=$(hdiutil attach -nobrowse -readwrite -imagekey diskimage-class=CRawDiskImage ios16-root.img | tail -1)
+          DEV=$(echo "$ATTACH" | awk '{print $1}')
+          MNT=$(echo "$ATTACH" | awk '{for(i=3;i<=NF;i++) printf "%s%s",$i,(i<NF?" ":"")}')
+          [ -n "$MNT" ] || { echo "::error::Не смог примонтировать ios16-root.img"; exit 1; }
+          echo "mounted at $MNT ($DEV)"
+          sudo python3 tools/sweet-root-tweaks.py "$MNT"
+          sudo umount "$MNT" || sudo hdiutil detach "$DEV" -force
+          ls -lh ios16-root.img
+
+      - name: Convert to sparse image
+        run: |
+          img2simg ios16-root.img ios16-root.simg
+          ls -lh ios16-root.simg
+          cp ios16-root.simg out/
+
+      # ---------- RELEASE ----------
+      - name: Checksums
+        run: |
+          (cd out && shasum -a 256 kernel.* vince-xnu.img ios16-root.simg > SHA256SUMS)
+          cat out/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xnu-release
+          path: out/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag_name || github.ref_name }}
+          name: ${{ github.event.inputs.tag_name || github.ref_name }}
+          draft: false
+          prerelease: false
+          files: |
+            out/kernel.development.sweet
+            out/vince-xnu.img
+            out/ios16-root.simg
+            out/SHA256SUMS
+          fail_on_unmatched_files: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
