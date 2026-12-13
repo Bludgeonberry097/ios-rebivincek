@@ -1,4 +1,3 @@
-
 name: build-image
 
 on:
@@ -48,8 +47,6 @@ jobs:
       - name: SlimHub cleanup
         uses: rokibhasansagar/slimhub_actions@main
         with:
-          # Preserve GitHub CLI and Node runtimes.
-          # Everything else required will be installed below.
           retain: "vcs,nodejs_npm,toolcache_node"
 
       - name: Verify cleaned runner
@@ -173,37 +170,48 @@ jobs:
         run: |
           set -euo pipefail
 
-          IPSW_TAG=$(curl -fsSL \
-            https://api.github.com/repos/blacktop/ipsw/releases/latest \
-            | jq -er '.tag_name')
+          # Pin a known published release.
+          # Do not query api.github.com/releases/latest:
+          # the previous request returned HTTP 403.
 
-          if [ -z "$IPSW_TAG" ]; then
-            echo "::error::Could not determine ipsw version"
-            exit 1
-          fi
+          IPSW_CLI_VERSION="3.1.761"
+          IPSW_TAG="v${IPSW_CLI_VERSION}"
 
-          IPSW_VERSION="${IPSW_TAG#v}"
+          IPSW_ARCHIVE="/tmp/ipsw-linux.tar.gz"
+          IPSW_EXTRACT="/tmp/ipsw-extract"
 
-          echo "ipsw release: $IPSW_TAG"
+          IPSW_URL="https://github.com/blacktop/ipsw/releases/download/${IPSW_TAG}/ipsw_${IPSW_CLI_VERSION}_linux_x86_64.tar.gz"
 
-          IPSW_URL="https://github.com/blacktop/ipsw/releases/latest/download/ipsw_${IPSW_VERSION}_linux_x86_64.tar.gz"
+          echo "Installing ipsw ${IPSW_TAG}"
+          echo "Download URL: ${IPSW_URL}"
 
-          curl -fL "$IPSW_URL" \
-            -o /tmp/ipsw-linux.tar.gz
+          curl --fail --location \
+            --retry 3 \
+            --retry-all-errors \
+            --retry-delay 3 \
+            "$IPSW_URL" \
+            --output "$IPSW_ARCHIVE"
 
-          mkdir -p /tmp/ipsw-extract
+          test -s "$IPSW_ARCHIVE"
 
-          tar -xzf /tmp/ipsw-linux.tar.gz \
-            -C /tmp/ipsw-extract
+          mkdir -p "$IPSW_EXTRACT"
 
-          IPSW_BIN=$(find /tmp/ipsw-extract \
+          tar -xzf "$IPSW_ARCHIVE" \
+            -C "$IPSW_EXTRACT"
+
+          IPSW_BIN=$(find "$IPSW_EXTRACT" \
             -type f \
             -name ipsw \
             -print -quit)
 
           if [ -z "$IPSW_BIN" ]; then
             echo "::error::ipsw executable not found"
-            find /tmp/ipsw-extract -type f -print
+
+            find "$IPSW_EXTRACT" \
+              -maxdepth 4 \
+              -type f \
+              -print
+
             exit 1
           fi
 
@@ -729,7 +737,7 @@ jobs:
           echo "Final images uploaded."
 
       # ==========================================
-      # 21. Remove temporary source archives
+      # 21. Remove temporary source ZIPs
       # ==========================================
 
       - name: Remove temporary source ZIPs
