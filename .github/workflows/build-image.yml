@@ -25,11 +25,15 @@ jobs:
     timeout-minutes: 180
 
     steps:
+      # ==========================================
+      # 1. Checkout repository
+      # ==========================================
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
       # ==========================================
-      # 1. Resolve Release tag
+      # 2. Resolve Release tag
       # ==========================================
 
       - name: Resolve release
@@ -52,7 +56,7 @@ jobs:
           echo "================================"
 
       # ==========================================
-      # 2. Download xnu-kernel.zip
+      # 3. Download xnu-kernel.zip
       # ==========================================
 
       - name: Download XNU kernel archive
@@ -64,7 +68,8 @@ jobs:
 
           mkdir -p out
 
-          echo "Downloading xnu-kernel.zip from release: $TAG"
+          echo "Downloading xnu-kernel.zip..."
+          echo "Release: $TAG"
 
           # Download ONLY xnu-kernel.zip.
           # xnu-buildtree.zip is intentionally ignored.
@@ -75,7 +80,10 @@ jobs:
             --dir out/ \
             --clobber
 
-          test -s out/xnu-kernel.zip
+          if [ ! -s out/xnu-kernel.zip ]; then
+            echo "::error::xnu-kernel.zip not found or empty"
+            exit 1
+          fi
 
           echo "Downloaded archive:"
           ls -lh out/xnu-kernel.zip
@@ -86,12 +94,13 @@ jobs:
 
           mkdir -p out/kernel
 
-          unzip -o out/xnu-kernel.zip -d out/kernel/
+          unzip -o out/xnu-kernel.zip \
+            -d out/kernel/
 
           echo "Archive contents:"
           find out/kernel -type f -print
 
-          # Find actual compiled kernel.
+          # Locate compiled kernel.
 
           KERNEL_PATH=$(find out/kernel \
             -type f \
@@ -104,7 +113,7 @@ jobs:
           fi
 
           if [ ! -s "$KERNEL_PATH" ]; then
-            echo "::error::Kernel is empty"
+            echo "::error::Kernel file is empty"
             exit 1
           fi
 
@@ -116,7 +125,7 @@ jobs:
           ls -lh "$KERNEL_PATH"
 
       # ==========================================
-      # 3. Install dependencies
+      # 4. Install dependencies
       # ==========================================
 
       - name: Install dependencies
@@ -124,6 +133,8 @@ jobs:
           set -e
 
           brew install blacktop/tap/ipsw rsync
+
+          echo "Cloning android-simg2img..."
 
           git clone --depth 1 \
             https://github.com/anestisb/android-simg2img.git \
@@ -136,10 +147,12 @@ jobs:
             /tmp/simg2img/simg2img \
             /usr/local/bin/
 
+          echo "Installed tools:"
           ipsw version
+          img2simg -h || true
 
       # ==========================================
-      # 4. Cache IPSW
+      # 5. Cache IPSW
       # ==========================================
 
       - name: Cache IPSW
@@ -150,7 +163,7 @@ jobs:
           key: ipsw-iPhone10_3-${{ env.IPSW_VERSION }}
 
       # ==========================================
-      # 5. Download and extract DeviceTree
+      # 6. Download and extract DeviceTree
       # ==========================================
 
       - name: Download and extract IPSW
@@ -165,7 +178,9 @@ jobs:
             -name '*.ipsw' \
             -print -quit)
 
-          if [ -z "$IPSW_FILE" ]; then
+          # Download IPSW only if it is not cached.
+
+          if [ -z "$IPSW_FILE" ] || [ ! -s "$IPSW_FILE" ]; then
             echo "IPSW cache miss. Downloading..."
 
             ipsw download ipsw \
@@ -184,24 +199,26 @@ jobs:
           fi
 
           if [ -z "$IPSW_FILE" ] || [ ! -s "$IPSW_FILE" ]; then
-            echo "::error::IPSW is missing or empty"
+            echo "::error::IPSW download failed"
             exit 1
           fi
 
-          # Remove previous extracted DeviceTree directory
-          # to prevent stale files from being selected.
+          echo "Selected IPSW:"
+          ls -lh "$IPSW_FILE"
+
+          # ======================================
+          # Extract DeviceTree
+          # ======================================
 
           rm -rf research/ipsw-x/adt
 
           mkdir -p research/ipsw-x/adt
 
-          # Extract DeviceTree.
-
           ipsw extract --dtree \
             "$IPSW_FILE" \
             -o research/ipsw-x/adt/
 
-          echo "Searching for DeviceTree.d22ap.im4p..."
+          echo "Searching for iPhone X DeviceTree..."
 
           # ipsw creates nested directories:
           # adt/20H19__iPhone10,3_6/Firmware/all_flash/
@@ -223,12 +240,14 @@ jobs:
             exit 1
           fi
 
+          test -s "$DTREE_PATH"
+
           echo "Found DeviceTree:"
           echo "$DTREE_PATH"
 
-          test -s "$DTREE_PATH"
-
-          # Extract IM4P payload.
+          # ======================================
+          # Extract IM4P payload
+          # ======================================
 
           ipsw img4 im4p extract \
             "$DTREE_PATH" \
@@ -236,33 +255,46 @@ jobs:
 
           test -s research/ipsw-x/d22ap.adt
 
-          echo "DeviceTree successfully extracted:"
+          echo "Extracted iPhone X DeviceTree:"
           ls -lh research/ipsw-x/d22ap.adt
 
       # ==========================================
-      # 6. Build Vince XNU boot image
+      # 7. Build Vince XNU boot image
       # ==========================================
 
       - name: Build vince-xnu.img
         run: |
           set -e
 
+          DTB_PATH="research/ipsw-x/d22ap.adt"
+
+          if [ ! -s "$DTB_PATH" ]; then
+            echo "::error::DeviceTree payload is missing"
+            exit 1
+          fi
+
+          if [ ! -s "$KERNEL_PATH" ]; then
+            echo "::error::Kernel is missing"
+            exit 1
+          fi
+
+          echo "Building Vince boot image..."
+
           python3 vince/tools/vince_pack.py \
             "$KERNEL_PATH" \
             out/vince-xnu.img \
+            --dtb "$DTB_PATH" \
             --cmdline "debug=0xc serial=3 cpus=8 keepsyms=1 rd=emmcroot0 emmcrw=1 rootrw=1 \
             unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin \
-            launchd_unsecure_cache=1 wdt=-1" \
-            --native \
-            --quiet
+            launchd_unsecure_cache=1 wdt=-1"
 
           test -s out/vince-xnu.img
 
-          echo "Boot image created:"
+          echo "Boot image successfully created:"
           ls -lh out/vince-xnu.img
 
       # ==========================================
-      # 7. Extract iOS DMGs
+      # 8. Extract iOS DMGs
       # ==========================================
 
       - name: Extract DMGs from IPSW
@@ -277,7 +309,10 @@ jobs:
             -name '*.ipsw' \
             -print -quit)
 
-          test -n "$IPSW_FILE"
+          if [ -z "$IPSW_FILE" ]; then
+            echo "::error::IPSW not found"
+            exit 1
+          fi
 
           ipsw extract --dmg \
             "$IPSW_FILE" \
@@ -291,7 +326,7 @@ jobs:
           test -s ipsw-extract/APPOS.dmg
 
       # ==========================================
-      # 8. Build iOS root filesystem
+      # 9. Build iOS root filesystem
       # ==========================================
 
       - name: Build ios16-root.img
@@ -308,10 +343,11 @@ jobs:
 
           test -s ios16-root.img
 
+          echo "Root filesystem created:"
           ls -lh ios16-root.img
 
       # ==========================================
-      # 9. Apply sweet-root-tweaks
+      # 10. Apply sweet-root-tweaks
       # ==========================================
 
       - name: Apply sweet-root-tweaks
@@ -340,6 +376,8 @@ jobs:
           echo "Mounted device: $DEV"
           echo "Mount point: $MNT"
 
+          # Always detach image, even if tweaks fail.
+
           cleanup() {
             sudo umount "$MNT" 2>/dev/null || true
             hdiutil detach "$DEV" -force 2>/dev/null || true
@@ -354,8 +392,10 @@ jobs:
 
           trap - EXIT
 
+          echo "sweet-root-tweaks completed."
+
       # ==========================================
-      # 10. Convert to sparse image
+      # 11. Convert to sparse image
       # ==========================================
 
       - name: Convert to sparse image
@@ -372,7 +412,7 @@ jobs:
           ls -lh out/ios16-root.simg
 
       # ==========================================
-      # 11. Generate SHA256 checksums
+      # 12. Generate SHA256SUMS
       # ==========================================
 
       - name: Generate SHA256SUMS
@@ -385,10 +425,11 @@ jobs:
             ios16-root.simg \
             > SHA256SUMS
 
+          echo "Checksums:"
           cat SHA256SUMS
 
       # ==========================================
-      # 12. Upload final image artifacts
+      # 13. Upload image artifacts
       # ==========================================
 
       - name: Upload image artifacts
@@ -403,7 +444,7 @@ jobs:
           retention-days: 7
 
       # ==========================================
-      # 13. Update Release notes
+      # 14. Update Release notes
       # ==========================================
 
       - name: Update release notes
@@ -420,7 +461,7 @@ jobs:
 
           Based on iOS 16.7.
 
-          ## Images
+          ## Build images
 
           - `vince-xnu.img` — XNU boot image.
           - `ios16-root.simg` — iOS 16.7 sparse root filesystem.
@@ -451,7 +492,7 @@ jobs:
             --notes "$NOTES"
 
       # ==========================================
-      # 14. Upload final images to Release
+      # 15. Upload final images to Release
       # ==========================================
 
       - name: Upload images to Release
@@ -472,6 +513,6 @@ jobs:
             out/SHA256SUMS \
             --clobber
 
-          echo "Final Release assets:"
+          echo "Release assets:"
           gh release view "$TAG" \
             --repo "$GITHUB_REPOSITORY"
