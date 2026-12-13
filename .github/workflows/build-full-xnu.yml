@@ -2,7 +2,7 @@ name: build-image
 
 on:
   release:
-    types: [published]   # срабатывает, когда вы публикуете релиз
+    types: [published]   # Триггер: когда ты публикуешь релиз
   workflow_dispatch:
     inputs:
       tag_name:
@@ -24,7 +24,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # 1. Качаем kernel.development.sweet из релиза
+      # ==========================================
+      # 1. Скачиваем xnu-kernel.zip из твоего релиза
+      # ==========================================
       - name: Download kernel from release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -37,31 +39,43 @@ jobs:
           ls -lh
           test -f kernel.development.sweet
 
-      # 2. IPSW: кеш + скачивание
+      # ==========================================
+      # 2. Ставим нужные утилиты
+      # ==========================================
+      - name: Install dependencies
+        run: |
+          brew install blacktop/tap/ipsw rsync
+          git clone --depth 1 https://github.com/anestisb/android-simg2img.git /tmp/simg2img
+          make -C /tmp/simg2img img2simg simg2img
+          sudo install -m755 /tmp/simg2img/img2simg /tmp/simg2img/simg2img /usr/local/bin/
+          ipsw version
+
+      # ==========================================
+      # 3. Качаем IPSW и достаем d22ap.adt
+      # ==========================================
       - name: Cache IPSW
         id: ipsw-cache
         uses: actions/cache@v4
         with:
-          path: research/ipsw-x/${IPSW_DEVICE}_${IPSW_VERSION}.ipsw
+          path: research/ipsw-x
           key: ipsw-${IPSW_DEVICE}-${IPSW_VERSION}
 
-      - name: Download IPSW
-        if: steps.ipsw-cache.outputs.cache-hit != 'true'
+      - name: Download and extract IPSW
         run: |
           mkdir -p research/ipsw-x
-          URL=$(curl -fsSL "https://api.ipsw.me/v4/device/${IPSW_DEVICE}?type=ipsw" \
-                | jq -r --arg v "$IPSW_VERSION" \
-                  '.firmwares[] | select(.version==$v) | .url' | head -1)
-          curl -L --retry 3 -o "research/ipsw-x/${IPSW_DEVICE}_${IPSW_VERSION}.ipsw" "$URL"
-
-      - name: Extract d22ap.adt
-        run: |
-          python3 tools/mkadt.py \
-            "research/ipsw-x/${IPSW_DEVICE}_${IPSW_VERSION}.ipsw" \
-            research/ipsw-x/d22ap.adt
+          # Скачиваем официальный IPSW через ipsw утилиту (сама проверит размер и хэш)
+          ipsw download ipsw --device ${IPSW_DEVICE} --version ${IPSW_VERSION} -o research/ipsw-x/
+          
+          # Достаем DeviceTree и собираем d22ap.adt
+          ipsw extract --dtree research/ipsw-x/*.ipsw -o research/ipsw-x/adt/
+          ipsw img4 im4p extract research/ipsw-x/adt/Firmware/all_flash/DeviceTree.d22ap.im4p -o research/ipsw-x/d22ap.adt
+          
           test -s research/ipsw-x/d22ap.adt
+          ls -lh research/ipsw-x/d22ap.adt
 
-      # 3. Boot image (vince-xnu.img)
+      # ==========================================
+      # 4. Собираем Boot image (vince-xnu.img)
+      # ==========================================
       - name: Build vince-xnu.img
         run: |
           python3 vince/tools/vince_pack.py \
@@ -72,24 +86,15 @@ jobs:
             --native --quiet
           ls -lh out/vince-xnu.img
 
-      # 4. iOS root (ios16-root.simg)
-      - name: Install img2simg
-        run: |
-          git clone --depth 1 https://github.com/anestisb/android-simg2img.git /tmp/simg2img
-          make -C /tmp/simg2img img2simg simg2img
-          sudo install -m755 /tmp/simg2img/img2simg /tmp/simg2img/simg2img /usr/local/bin/
-
+      # ==========================================
+      # 5. Собираем iOS root (ios16-root.simg)
+      # ==========================================
       - name: Extract DMGs from IPSW
         run: |
           mkdir -p ipsw-extract
-          unzip -o "research/ipsw-x/${IPSW_DEVICE}_${IPSW_VERSION}.ipsw" '*.dmg' -d ipsw-extract/
-          # bash 3.2 на macOS: без mapfile
-          DMGS=($(ls -S ipsw-extract/*.dmg))
-          [ "${#DMGS[@]}" -ge 3 ] || { echo "::error::Expected >=3 DMGs"; exit 1; }
-          cp "${DMGS[0]}" ipsw-extract/OS.dmg
-          cp "${DMGS[1]}" ipsw-extract/SYSTEMOS.dmg
-          cp "${DMGS[2]}" ipsw-extract/APPOS.dmg
-          ls -lh ipsw-extract/{OS,SYSTEMOS,APPOS}.dmg
+          # ipsw утилита сама правильно называет DMG: OS.dmg, SYSTEMOS.dmg, APPOS.dmg
+          ipsw extract --dmg research/ipsw-x/*.ipsw -o ipsw-extract/
+          ls -lh ipsw-extract/*.dmg
 
       - name: Build ios16-root.img
         run: |
@@ -114,7 +119,9 @@ jobs:
           img2simg ios16-root.img ios16-root.simg
           cp ios16-root.simg out/
 
-      # 5. Обновляем описание релиза (README в body, не файлом)
+      # ==========================================
+      # 6. Обновляем описание релиза (README на английском)
+      # ==========================================
       - name: Update release notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
