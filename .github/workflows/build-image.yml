@@ -147,7 +147,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: research/ipsw-x
-          key: ipsw-${{ env.IPSW_DEVICE }}-${{ env.IPSW_VERSION }}
+          key: ipsw-iPhone10_3-${{ env.IPSW_VERSION }}
 
       # ==========================================
       # 5. Download and extract DeviceTree
