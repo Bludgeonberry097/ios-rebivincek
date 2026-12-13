@@ -14,6 +14,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 env:
   IPSW_DEVICE: 'iPhone10,3'
@@ -21,42 +22,277 @@ env:
 
 jobs:
   build-image:
-    runs-on: macos-15
-    timeout-minutes: 180
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
 
     steps:
+
       # ==========================================
       # 1. Checkout repository
       # ==========================================
 
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag_name || github.ref }}
 
       # ==========================================
-      # 2. Resolve Release tag
+      # 2. SlimHub cleanup
+      # ==========================================
+
+      - name: Disk space before cleanup
+        run: |
+          echo "Disk before SlimHub:"
+          df -h /
+
+      - name: SlimHub cleanup
+        uses: rokibhasansagar/slimhub_actions@main
+        with:
+          # Preserve GitHub CLI and Node runtimes.
+          # Everything else required will be installed below.
+          retain: "vcs,nodejs_npm,toolcache_node"
+
+      - name: Verify cleaned runner
+        run: |
+          set -e
+
+          echo "Disk after SlimHub:"
+          df -h /
+
+          echo "Available tools:"
+          command -v git
+          command -v gh
+
+          git --version
+          gh --version
+
+          echo "Runner:"
+          uname -a
+
+      # ==========================================
+      # 3. Install ALL Linux dependencies
+      # ==========================================
+
+      - name: Install Linux dependencies
+        run: |
+          set -euo pipefail
+
+          sudo apt-get update
+
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            build-essential \
+            gcc \
+            g++ \
+            make \
+            cmake \
+            ninja-build \
+            pkg-config \
+            git \
+            curl \
+            wget \
+            jq \
+            unzip \
+            zip \
+            tar \
+            gzip \
+            xz-utils \
+            cpio \
+            rsync \
+            fuse3 \
+            libfuse3-dev \
+            libattr1-dev \
+            zlib1g-dev \
+            libbz2-dev \
+            liblzma-dev \
+            libssl-dev \
+            hfsprogs \
+            hfsutils \
+            python3 \
+            python3-pip \
+            python3-venv \
+            kmod \
+            util-linux
+
+          echo "Installed dependency versions:"
+
+          gcc --version
+          cmake --version
+          python3 --version
+          git --version
+          gh --version
+
+          echo "Filesystem tools:"
+
+          command -v fsck.hfsplus
+          command -v mkfs.hfsplus || true
+
+          echo "Disk after dependencies:"
+          df -h /
+
+      # ==========================================
+      # 4. Build APFS-FUSE
+      # ==========================================
+
+      - name: Build and install apfs-fuse
+        run: |
+          set -euo pipefail
+
+          git clone --depth 1 \
+            --recurse-submodules \
+            https://github.com/sgan81/apfs-fuse.git \
+            /tmp/apfs-fuse
+
+          echo "Configuring apfs-fuse..."
+
+          cmake \
+            -S /tmp/apfs-fuse \
+            -B /tmp/apfs-fuse/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DUSE_FUSE3=ON
+
+          echo "Building apfs-fuse..."
+
+          cmake --build /tmp/apfs-fuse/build \
+            --parallel 2
+
+          echo "Installing apfs-fuse..."
+
+          sudo cmake --install /tmp/apfs-fuse/build
+
+          sudo ldconfig
+
+          command -v apfs-fuse
+
+          echo "APFS-FUSE ready."
+
+      # ==========================================
+      # 5. Install ipsw
+      # ==========================================
+
+      - name: Install ipsw
+        run: |
+          set -euo pipefail
+
+          IPSW_TAG=$(curl -fsSL \
+            https://api.github.com/repos/blacktop/ipsw/releases/latest \
+            | jq -er '.tag_name')
+
+          if [ -z "$IPSW_TAG" ]; then
+            echo "::error::Could not determine ipsw version"
+            exit 1
+          fi
+
+          IPSW_VERSION="${IPSW_TAG#v}"
+
+          echo "ipsw release: $IPSW_TAG"
+
+          IPSW_URL="https://github.com/blacktop/ipsw/releases/latest/download/ipsw_${IPSW_VERSION}_linux_x86_64.tar.gz"
+
+          curl -fL "$IPSW_URL" \
+            -o /tmp/ipsw-linux.tar.gz
+
+          mkdir -p /tmp/ipsw-extract
+
+          tar -xzf /tmp/ipsw-linux.tar.gz \
+            -C /tmp/ipsw-extract
+
+          IPSW_BIN=$(find /tmp/ipsw-extract \
+            -type f \
+            -name ipsw \
+            -print -quit)
+
+          if [ -z "$IPSW_BIN" ]; then
+            echo "::error::ipsw executable not found"
+            find /tmp/ipsw-extract -type f -print
+            exit 1
+          fi
+
+          sudo install -m755 \
+            "$IPSW_BIN" \
+            /usr/local/bin/ipsw
+
+          ipsw version
+
+          echo "ipsw installation successful."
+
+      # ==========================================
+      # 6. Build simg2img / img2simg
+      # ==========================================
+
+      - name: Build Android sparse image utilities
+        run: |
+          set -euo pipefail
+
+          git clone --depth 1 \
+            https://github.com/anestisb/android-simg2img.git \
+            /tmp/simg2img
+
+          make -C /tmp/simg2img \
+            img2simg \
+            simg2img
+
+          sudo install -m755 \
+            /tmp/simg2img/img2simg \
+            /tmp/simg2img/simg2img \
+            /usr/local/bin/
+
+          command -v img2simg
+          command -v simg2img
+
+          echo "Sparse image tools ready."
+
+      # ==========================================
+      # 7. Check required dependencies
+      # ==========================================
+
+      - name: Verify build environment
+        run: |
+          set -euo pipefail
+
+          for tool in \
+            git gh ipsw \
+            apfs-fuse \
+            img2simg simg2img \
+            rsync \
+            fsck.hfsplus \
+            python3
+          do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "::error::Missing dependency: $tool"
+              exit 1
+            fi
+          done
+
+          echo "All required commands are available."
+
+          df -h /
+
+      # ==========================================
+      # 8. Resolve Release tag
       # ==========================================
 
       - name: Resolve release
         id: release
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.event.release.tag_name || inputs.tag_name }}
         run: |
-          set -e
+          set -euo pipefail
 
           if [ -z "$TAG" ]; then
             echo "::error::Release tag is empty"
             exit 1
           fi
 
+          gh release view "$TAG" \
+            --repo "$GITHUB_REPOSITORY" >/dev/null
+
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-          echo "================================"
-          echo "VINCE IMAGE BUILD"
-          echo "Release: $TAG"
-          echo "================================"
+          echo "Building release: $TAG"
 
       # ==========================================
-      # 3. Download xnu-kernel.zip
+      # 9. Download xnu-kernel.zip
       # ==========================================
 
       - name: Download XNU kernel archive
@@ -64,56 +300,46 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.release.outputs.tag }}
         run: |
-          set -e
+          set -euo pipefail
 
-          mkdir -p out
+          mkdir -p out/input out/kernel
 
           echo "Downloading xnu-kernel.zip..."
-          echo "Release: $TAG"
 
-          # Download ONLY xnu-kernel.zip.
-          # xnu-buildtree.zip is intentionally ignored.
+          # xnu-buildtree.zip is NOT downloaded.
+          # It is reserved for analysis.
 
           gh release download "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --pattern "xnu-kernel.zip" \
-            --dir out/ \
+            --dir out/input/ \
             --clobber
 
-          if [ ! -s out/xnu-kernel.zip ]; then
-            echo "::error::xnu-kernel.zip not found or empty"
-            exit 1
-          fi
+          test -s out/input/xnu-kernel.zip
 
-          echo "Downloaded archive:"
-          ls -lh out/xnu-kernel.zip
+          echo "Downloaded:"
+          ls -lh out/input/xnu-kernel.zip
 
-          # ======================================
-          # Extract kernel archive
-          # ======================================
+          # Extract kernel archive.
 
-          mkdir -p out/kernel
-
-          unzip -o out/xnu-kernel.zip \
+          unzip -o \
+            out/input/xnu-kernel.zip \
             -d out/kernel/
 
           echo "Archive contents:"
-          find out/kernel -type f -print
-
-          # Locate compiled kernel.
+          find out/kernel -maxdepth 5 -print
 
           KERNEL_PATH=$(find out/kernel \
-            -type f \
             -name 'kernel.development.sweet' \
             -print -quit)
 
           if [ -z "$KERNEL_PATH" ]; then
-            echo "::error::kernel.development.sweet not found in xnu-kernel.zip"
+            echo "::error::kernel.development.sweet not found"
             exit 1
           fi
 
           if [ ! -s "$KERNEL_PATH" ]; then
-            echo "::error::Kernel file is empty"
+            echo "::error::Kernel is empty or invalid"
             exit 1
           fi
 
@@ -121,56 +347,27 @@ jobs:
 
           echo "KERNEL_PATH=$KERNEL_PATH" >> "$GITHUB_ENV"
 
-          echo "Selected kernel:"
+          echo "Selected XNU kernel:"
           ls -lh "$KERNEL_PATH"
 
       # ==========================================
-      # 4. Install dependencies
+      # 10. Download IPSW
       # ==========================================
 
-      - name: Install dependencies
+      - name: Download IPSW
         run: |
-          set -e
-
-          brew install blacktop/tap/ipsw rsync
-
-          echo "Cloning android-simg2img..."
-
-          git clone --depth 1 \
-            https://github.com/anestisb/android-simg2img.git \
-            /tmp/simg2img
-
-          make -C /tmp/simg2img img2simg simg2img
-
-          sudo install -m755 \
-            /tmp/simg2img/img2simg \
-            /tmp/simg2img/simg2img \
-            /usr/local/bin/
-
-          echo "Installed tools:"
-          ipsw version
-          img2simg -h || true
-
-      # ==========================================
-      # 5. Cache IPSW
-      # ==========================================
-
-      - name: Cache IPSW
-        id: ipsw-cache
-        uses: actions/cache@v4
-        with:
-          path: research/ipsw-x
-          key: ipsw-iPhone10_3-${{ env.IPSW_VERSION }}
-
-      # ==========================================
-      # 6. Download and extract DeviceTree
-      # ==========================================
-
-      - name: Download and extract IPSW
-        run: |
-          set -e
+          set -euo pipefail
 
           mkdir -p research/ipsw-x
+
+          echo "Downloading official IPSW..."
+          echo "Device: $IPSW_DEVICE"
+          echo "iOS: $IPSW_VERSION"
+
+          ipsw download ipsw \
+            --device "$IPSW_DEVICE" \
+            --version "$IPSW_VERSION" \
+            -o research/ipsw-x/
 
           IPSW_FILE=$(find research/ipsw-x \
             -maxdepth 1 \
@@ -178,50 +375,35 @@ jobs:
             -name '*.ipsw' \
             -print -quit)
 
-          # Download IPSW only if it is not cached.
-
-          if [ -z "$IPSW_FILE" ] || [ ! -s "$IPSW_FILE" ]; then
-            echo "IPSW cache miss. Downloading..."
-
-            ipsw download ipsw \
-              --device "$IPSW_DEVICE" \
-              --version "$IPSW_VERSION" \
-              -o research/ipsw-x/
-
-            IPSW_FILE=$(find research/ipsw-x \
-              -maxdepth 1 \
-              -type f \
-              -name '*.ipsw' \
-              -print -quit)
-          else
-            echo "Using cached IPSW:"
-            ls -lh "$IPSW_FILE"
-          fi
-
           if [ -z "$IPSW_FILE" ] || [ ! -s "$IPSW_FILE" ]; then
             echo "::error::IPSW download failed"
             exit 1
           fi
 
-          echo "Selected IPSW:"
+          echo "IPSW_FILE=$IPSW_FILE" >> "$GITHUB_ENV"
+
           ls -lh "$IPSW_FILE"
 
-          # ======================================
-          # Extract DeviceTree
-          # ======================================
+      # ==========================================
+      # 11. Extract Apple DeviceTree
+      # ==========================================
+
+      - name: Extract Apple DeviceTree
+        run: |
+          set -euo pipefail
 
           rm -rf research/ipsw-x/adt
 
           mkdir -p research/ipsw-x/adt
 
+          echo "Extracting DeviceTree..."
+
           ipsw extract --dtree \
             "$IPSW_FILE" \
             -o research/ipsw-x/adt/
 
-          echo "Searching for iPhone X DeviceTree..."
-
           # ipsw creates nested directories:
-          # adt/20H19__iPhone10,3_6/Firmware/all_flash/
+          # 20H19__iPhone10,3_6/Firmware/all_flash/
 
           DTREE_PATH=$(find research/ipsw-x/adt \
             -type f \
@@ -231,7 +413,6 @@ jobs:
           if [ -z "$DTREE_PATH" ]; then
             echo "::error::DeviceTree.d22ap.im4p not found"
 
-            echo "Available DeviceTree files:"
             find research/ipsw-x/adt \
               -type f \
               -name 'DeviceTree*.im4p' \
@@ -240,14 +421,11 @@ jobs:
             exit 1
           fi
 
-          test -s "$DTREE_PATH"
-
-          echo "Found DeviceTree:"
+          echo "Found Apple DeviceTree:"
           echo "$DTREE_PATH"
 
-          # ======================================
-          # Extract IM4P payload
-          # ======================================
+          # Extract Apple ADT payload.
+          # This is not an Android FDT.
 
           ipsw img4 im4p extract \
             "$DTREE_PATH" \
@@ -255,90 +433,111 @@ jobs:
 
           test -s research/ipsw-x/d22ap.adt
 
-          echo "Extracted iPhone X DeviceTree:"
+          echo "Apple ADT ready:"
           ls -lh research/ipsw-x/d22ap.adt
 
       # ==========================================
-      # 7. Build Vince XNU boot image
+      # 12. Build Vince XNU boot image
       # ==========================================
 
       - name: Build vince-xnu.img
         run: |
-          set -e
+          set -euo pipefail
 
-          DTB_PATH="research/ipsw-x/d22ap.adt"
+          test -s "$KERNEL_PATH"
+          test -s research/ipsw-x/d22ap.adt
 
-          if [ ! -s "$DTB_PATH" ]; then
-            echo "::error::DeviceTree payload is missing"
-            exit 1
-          fi
-
-          if [ ! -s "$KERNEL_PATH" ]; then
-            echo "::error::Kernel is missing"
-            exit 1
-          fi
+          mkdir -p out
 
           echo "Building Vince boot image..."
+
+          # vince_pack.py automatically reads:
+          # research/ipsw-x/d22ap.adt
+          #
+          # Do NOT pass it as --dtb.
+          # --dtb expects a flattened Android FDT.
+
+          # Current packer does not support --native
+          # or --quiet, so neither is supplied.
 
           python3 vince/tools/vince_pack.py \
             "$KERNEL_PATH" \
             out/vince-xnu.img \
-            --dtb "$DTB_PATH" \
-            --cmdline "debug=0xc serial=3 cpus=8 keepsyms=1 rd=emmcroot0 emmcrw=1 rootrw=1 \
-            unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin \
-            launchd_unsecure_cache=1 wdt=-1"
+            --cmdline "debug=0xc serial=3 cpus=8 keepsyms=1 rd=emmcroot0 emmcrw=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1"
 
           test -s out/vince-xnu.img
 
           echo "Boot image successfully created:"
           ls -lh out/vince-xnu.img
 
+          # Apple ADT is no longer needed after packing.
+          rm -rf research/ipsw-x/adt
+          rm -f research/ipsw-x/d22ap.adt
+
       # ==========================================
-      # 8. Extract iOS DMGs
+      # 13. Extract iOS DMGs
       # ==========================================
 
-      - name: Extract DMGs from IPSW
+      - name: Extract iOS DMGs
         run: |
-          set -e
+          set -euo pipefail
 
           mkdir -p ipsw-extract
 
-          IPSW_FILE=$(find research/ipsw-x \
-            -maxdepth 1 \
-            -type f \
-            -name '*.ipsw' \
-            -print -quit)
+          echo "Extracting OS, SYSTEMOS and APPOS..."
 
-          if [ -z "$IPSW_FILE" ]; then
-            echo "::error::IPSW not found"
-            exit 1
-          fi
+          # Run as root to avoid FUSE permission problems.
 
-          ipsw extract --dmg \
+          sudo ipsw extract --dmg \
             "$IPSW_FILE" \
             -o ipsw-extract/
 
           echo "Extracted DMGs:"
-          ls -lh ipsw-extract/*.dmg
+          find ipsw-extract \
+            -type f \
+            -name '*.dmg' \
+            -exec ls -lh {} \;
 
           test -s ipsw-extract/OS.dmg
           test -s ipsw-extract/SYSTEMOS.dmg
           test -s ipsw-extract/APPOS.dmg
 
+          echo "All required DMGs found."
+
+          # Save the exact paths.
+
+          echo "OS_DMG=$GITHUB_WORKSPACE/ipsw-extract/OS.dmg" >> "$GITHUB_ENV"
+          echo "SYSTEMOS_DMG=$GITHUB_WORKSPACE/ipsw-extract/SYSTEMOS.dmg" >> "$GITHUB_ENV"
+          echo "APPOS_DMG=$GITHUB_WORKSPACE/ipsw-extract/APPOS.dmg" >> "$GITHUB_ENV"
+
+          # Original IPSW is no longer needed.
+
+          sudo rm -f "$IPSW_FILE"
+
+          echo "Disk after IPSW extraction:"
+          df -h /
+
       # ==========================================
-      # 9. Build iOS root filesystem
+      # 14. Build iOS root filesystem
       # ==========================================
 
       - name: Build ios16-root.img
         run: |
-          set -e
+          set -euo pipefail
+
+          test -s "$OS_DMG"
+          test -s "$SYSTEMOS_DMG"
+          test -s "$APPOS_DMG"
 
           chmod +x tools/mkiosroot.sh
 
+          echo "Building iOS 16.7 root filesystem..."
+          echo "Using Linux APFS-FUSE and HFS+ tools."
+
           sudo -E bash tools/mkiosroot.sh \
-            ipsw-extract/OS.dmg \
-            ipsw-extract/SYSTEMOS.dmg \
-            ipsw-extract/APPOS.dmg \
+            "$OS_DMG" \
+            "$SYSTEMOS_DMG" \
+            "$APPOS_DMG" \
             ios16-root.img
 
           test -s ios16-root.img
@@ -346,61 +545,72 @@ jobs:
           echo "Root filesystem created:"
           ls -lh ios16-root.img
 
+          # DMGs are no longer needed after root creation.
+
+          sudo rm -rf ipsw-extract
+
+          echo "Disk after root filesystem build:"
+          df -h /
+
       # ==========================================
-      # 10. Apply sweet-root-tweaks
+      # 15. Check HFS+ and apply root tweaks
       # ==========================================
 
       - name: Apply sweet-root-tweaks
         run: |
-          set -e
+          set -euo pipefail
+
+          test -s ios16-root.img
+
+          sudo modprobe hfsplus || true
+
+          echo "Checking HFS+ filesystem..."
 
           sudo fsck.hfsplus -fy ios16-root.img || true
 
-          ATTACH=$(hdiutil attach \
-            -nobrowse \
-            -readwrite \
-            ios16-root.img | tail -1)
+          MOUNT_POINT="/mnt/iosroot"
 
-          DEV=$(echo "$ATTACH" | awk '{print $1}')
-
-          MNT=$(echo "$ATTACH" | awk '{
-            for(i=3;i<=NF;i++)
-              printf "%s%s",$i,(i<NF?" ":"")
-          }')
-
-          if [ -z "$MNT" ] || [ -z "$DEV" ]; then
-            echo "::error::Could not mount ios16-root.img"
-            exit 1
-          fi
-
-          echo "Mounted device: $DEV"
-          echo "Mount point: $MNT"
-
-          # Always detach image, even if tweaks fail.
+          sudo mkdir -p "$MOUNT_POINT"
 
           cleanup() {
-            sudo umount "$MNT" 2>/dev/null || true
-            hdiutil detach "$DEV" -force 2>/dev/null || true
+            if mountpoint -q "$MOUNT_POINT"; then
+              sudo umount "$MOUNT_POINT" || true
+            fi
           }
 
           trap cleanup EXIT
 
-          sudo python3 tools/sweet-root-tweaks.py "$MNT"
+          echo "Mounting root filesystem..."
 
-          sudo umount "$MNT"
-          hdiutil detach "$DEV"
+          sudo mount \
+            -t hfsplus \
+            -o loop,force \
+            ios16-root.img \
+            "$MOUNT_POINT"
+
+          echo "Mounted filesystem:"
+          mount | grep iosroot
+
+          echo "Applying sweet-root-tweaks..."
+
+          sudo python3 tools/sweet-root-tweaks.py \
+            "$MOUNT_POINT"
+
+          sudo sync
+
+          sudo umount "$MOUNT_POINT"
 
           trap - EXIT
 
-          echo "sweet-root-tweaks completed."
+          echo "Root tweaks completed."
 
       # ==========================================
-      # 11. Convert to sparse image
+      # 16. Convert to sparse image
       # ==========================================
 
       - name: Convert to sparse image
         run: |
-          set -e
+          set -euo pipefail
 
           img2simg \
             ios16-root.img \
@@ -408,19 +618,23 @@ jobs:
 
           test -s out/ios16-root.simg
 
-          echo "Sparse image created:"
+          echo "Sparse root image:"
           ls -lh out/ios16-root.simg
 
+          # Remove full-size intermediate image.
+
+          rm -f ios16-root.img
+
       # ==========================================
-      # 12. Generate SHA256SUMS
+      # 17. Generate checksums
       # ==========================================
 
       - name: Generate SHA256SUMS
         working-directory: out
         run: |
-          set -e
+          set -euo pipefail
 
-          shasum -a 256 \
+          sha256sum \
             vince-xnu.img \
             ios16-root.simg \
             > SHA256SUMS
@@ -429,10 +643,10 @@ jobs:
           cat SHA256SUMS
 
       # ==========================================
-      # 13. Upload image artifacts
+      # 18. Upload final Actions artifact
       # ==========================================
 
-      - name: Upload image artifacts
+      - name: Upload final image artifact
         uses: actions/upload-artifact@v4
         with:
           name: vince-images
@@ -444,7 +658,7 @@ jobs:
           retention-days: 7
 
       # ==========================================
-      # 14. Update Release notes
+      # 19. Update Release notes
       # ==========================================
 
       - name: Update release notes
@@ -452,16 +666,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.release.outputs.tag }}
         run: |
-          set -e
+          set -euo pipefail
 
           NOTES=$(cat <<'EOF'
           # Vince XNU Release
 
-          Experimental XNU port for Xiaomi Redmi 5 Plus (vince).
+          Experimental XNU and iOS 16.7 port
+          for Xiaomi Redmi 5 Plus (vince).
 
-          Based on iOS 16.7.
-
-          ## Build images
+          ## Images
 
           - `vince-xnu.img` — XNU boot image.
           - `ios16-root.simg` — iOS 16.7 sparse root filesystem.
@@ -483,7 +696,7 @@ jobs:
           ## Warning
 
           Experimental development build.
-          Flash at your own risk.
+          Back up your data before flashing.
           EOF
           )
 
@@ -492,7 +705,7 @@ jobs:
             --notes "$NOTES"
 
       # ==========================================
-      # 15. Upload final images to Release
+      # 20. Upload final images
       # ==========================================
 
       - name: Upload images to Release
@@ -500,7 +713,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.release.outputs.tag }}
         run: |
-          set -e
+          set -euo pipefail
 
           test -s out/vince-xnu.img
           test -s out/ios16-root.simg
@@ -513,6 +726,40 @@ jobs:
             out/SHA256SUMS \
             --clobber
 
-          echo "Release assets:"
+          echo "Final images uploaded."
+
+      # ==========================================
+      # 21. Remove temporary source archives
+      # ==========================================
+
+      - name: Remove temporary source ZIPs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          ASSETS=$(gh release view "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --json assets \
+            --jq '.assets[].name')
+
+          for asset in \
+            xnu-kernel.zip \
+            xnu-buildtree.zip
+          do
+            if printf '%s\n' "$ASSETS" | grep -Fxq "$asset"; then
+              echo "Removing temporary asset: $asset"
+
+              gh release delete-asset "$TAG" "$asset" \
+                --repo "$GITHUB_REPOSITORY" \
+                --yes
+            else
+              echo "Temporary asset not found: $asset"
+            fi
+          done
+
+          echo "Final Release contents:"
+
           gh release view "$TAG" \
             --repo "$GITHUB_REPOSITORY"
