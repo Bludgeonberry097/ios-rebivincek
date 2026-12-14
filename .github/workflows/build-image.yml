@@ -695,6 +695,7 @@ jobs:
 
       # ==========================================
       # 18. Upload final Actions artifact
+      # not upload out/ios16-root.sim
       # ==========================================
 
       - name: Upload final image artifact
@@ -703,7 +704,6 @@ jobs:
           name: vince-images
           path: |
             out/vince-xnu.img
-            out/ios16-root.simg
             out/SHA256SUMS
           if-no-files-found: error
           retention-days: 7
