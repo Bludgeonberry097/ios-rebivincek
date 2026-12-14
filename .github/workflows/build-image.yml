@@ -695,7 +695,7 @@ jobs:
 
       # ==========================================
       # 18. Upload final Actions artifact
-      # not upload out/ios16-root.sim
+      # not upload out/ios16-root.simg
       # ==========================================
 
       - name: Upload final image artifact
@@ -756,8 +756,58 @@ jobs:
             --notes "$NOTES"
 
       # ==========================================
-      # 20. Upload final images
+      # 20. Split RootFS and upload final Release assets
       # ==========================================
+
+      - name: Split RootFS for GitHub Release
+        run: |
+          set -euo pipefail
+
+          ROOTFS="out/ios16-root.simg"
+          RELEASE_DIR="release-assets"
+
+          test -s "$ROOTFS"
+          test -s out/vince-xnu.img
+          test -s out/SHA256SUMS
+
+          rm -rf "$RELEASE_DIR"
+          mkdir -p "$RELEASE_DIR"
+
+          echo "Splitting RootFS into 1900 MiB parts..."
+
+          split \
+            --bytes=1900M \
+            --numeric-suffixes=0 \
+            --suffix-length=3 \
+            "$ROOTFS" \
+            "$RELEASE_DIR/ios16-root.simg.part-"
+
+          echo ""
+          echo "Generated RootFS parts:"
+          ls -lh "$RELEASE_DIR"/ios16-root.simg.part-*
+
+          echo ""
+          echo "Checking individual asset sizes..."
+
+          MAX_SIZE=2147483648
+
+          for part in "$RELEASE_DIR"/ios16-root.simg.part-*; do
+            SIZE=$(stat -c '%s' "$part")
+
+            echo "$(basename "$part"): $SIZE bytes"
+
+            if [ "$SIZE" -ge "$MAX_SIZE" ]; then
+              echo "::error::Release asset exceeds GitHub's 2 GiB limit: $part"
+              exit 1
+            fi
+          done
+
+          cp out/vince-xnu.img "$RELEASE_DIR/"
+          cp out/SHA256SUMS "$RELEASE_DIR/"
+
+          echo ""
+          echo "Final Release assets:"
+          ls -lh "$RELEASE_DIR"
 
       - name: Upload images to Release
         env:
@@ -766,15 +816,28 @@ jobs:
         run: |
           set -euo pipefail
 
-          test -s out/vince-xnu.img
-          test -s out/ios16-root.simg
-          test -s out/SHA256SUMS
+          test -s release-assets/vince-xnu.img
+          test -s release-assets/SHA256SUMS
+
+          PART_COUNT=$(find release-assets \
+            -maxdepth 1 \
+            -type f \
+            -name 'ios16-root.simg.part-*' \
+            | wc -l)
+
+          if [ "$PART_COUNT" -eq 0 ]; then
+            echo "::error::No RootFS parts found"
+            exit 1
+          fi
+
+          echo "Uploading kernel, RootFS parts and checksums..."
+          echo "RootFS part count: $PART_COUNT"
 
           gh release upload "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
-            out/vince-xnu.img \
-            out/ios16-root.simg \
-            out/SHA256SUMS \
+            release-assets/vince-xnu.img \
+            release-assets/ios16-root.simg.part-* \
+            release-assets/SHA256SUMS \
             --clobber
 
           echo "Final images uploaded."
@@ -811,6 +874,5 @@ jobs:
           done
 
           echo "Final Release contents:"
-
           gh release view "$TAG" \
             --repo "$GITHUB_REPOSITORY"
