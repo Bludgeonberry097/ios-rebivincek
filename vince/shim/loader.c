@@ -187,6 +187,28 @@ static void fail(const char *why)
 		cpu_halt();
 }
 
+/* Show what LK put in /memory/reg (raw big-endian cells, 6 per line, at most 12), to learn the RAM banks of this phone */
+static void show_memory(uint64_t dtb)
+{
+	uint32_t len = 0;
+	const uint8_t *m = fdt_prop((const uint8_t *)dtb, "/memory", "reg", &len);
+
+	ps("/memory reg len "); px(len, 3);
+	if (!m) {
+		ps(" (none)");
+		pe(YELLOW);
+		return;
+	}
+	pe(WHITE);
+	for (uint32_t i = 0; i + 4 <= len && i < 48; i += 24) {
+		ps("mem");
+		for (uint32_t j = i; j + 4 <= len && j < i + 24; j += 4) {
+			ps(" "); px(fdt_be32(m + j), 8);
+		}
+		pe(WHITE);
+	}
+}
+
 void loader_main(uint64_t dtb, uint64_t img)
 {
 	uint64_t rd_start = 0, rd_end = 0;
@@ -199,6 +221,7 @@ void loader_main(uint64_t dtb, uint64_t img)
 	ps(" EL="); px((rsr("currentel") >> 2) & 3, 1);
 	ps(" MPIDR="); px(rsr("mpidr_el1") & 0xffffff, 6); pe(WHITE);
 
+	show_memory(dtb);
 	if (img != LK_IMG_REF) {
 		ps("note: LK base differs from the measured one by "); px(img - LK_IMG_REF, 9); pe(YELLOW);
 	}
