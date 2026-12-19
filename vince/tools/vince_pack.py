@@ -62,9 +62,20 @@ def main():
     ap.add_argument('out')
     ap.add_argument('--cmdline', default=DEFAULT_CMDLINE)
     ap.add_argument('--ramdisk', help='root image for md0 (boot with rd=md0), optional')
+    ap.add_argument('--lk-ramdisk-pa', type=lambda x: int(x, 0), default=LK_RAMDISK_PA,
+                    help='where LK put the ramdisk (default %(default)#x; 0x43600000 on LK builds shifted by +0x30000000)')
+    ap.add_argument('--phys-base', type=lambda x: int(x, 0), default=mkadt_vince.PHYS_BASE,
+                    help='start of the RAM handed to xnu, 2 MiB aligned (default %(default)#x)')
+    ap.add_argument('--mem-size', type=lambda x: int(x, 0), default=mkadt_vince.MEM_SIZE,
+                    help='size of the RAM handed to xnu (default %(default)#x)')
     ap.add_argument('--loader', default=os.path.join(HERE, '..', 'prebuilt', 'loader.Image'))
     ap.add_argument('--dtb', default=os.path.join(HERE, '..', 'prebuilt', 'stock-appended.dtb'))
     a = ap.parse_args()
+
+    if a.phys_base & 0x1fffff:
+        sys.exit('--phys-base must be 2 MiB aligned')
+    # build() reads these module globals when it writes dram-base/dram-size into the ADT
+    mkadt_vince.PHYS_BASE, mkadt_vince.MEM_SIZE = a.phys_base, a.mem_size
 
     loader = open(a.loader, 'rb').read()
     assert loader[56:60] == b'ARM\x64', 'loader is not an arm64 Image'
@@ -76,13 +87,13 @@ def main():
         open(adt_path, 'wb').write(adt.serialize(mkadt_vince.build()))
         payload, info = mkpayload.build(a.kernel, adt_path, a.cmdline, a.ramdisk)
 
-    phys_base, mem_size = mkadt_vince.PHYS_BASE, mkadt_vince.MEM_SIZE
-    limit = phys_base - LK_RAMDISK_PA
-    if len(payload) > limit:
-        sys.exit(f'payload is {len(payload):#x} bytes, but only {limit:#x} fit between the ramdisk address '
-                 f'{LK_RAMDISK_PA:#x} and the kernel RAM at {phys_base:#x}')
+    phys_base, mem_size = a.phys_base, a.mem_size
+    rd_pa = a.lk_ramdisk_pa
+    if rd_pa < phys_base + mem_size and rd_pa + len(payload) > phys_base:
+        sys.exit(f'ramdisk {rd_pa:#x}..{rd_pa + len(payload):#x} overlaps the kernel RAM {phys_base:#x}..{phys_base + mem_size:#x}; '
+                 f'pick another --phys-base/--mem-size')
     open(a.out, 'wb').write(make_boot_img(loader, dtb, payload))
-    print(f"payload   {len(payload):#x} bytes at ramdisk {LK_RAMDISK_PA:#x}..{LK_RAMDISK_PA + len(payload):#x}")
+    print(f"payload   {len(payload):#x} bytes at ramdisk {rd_pa:#x}..{rd_pa + len(payload):#x}")
     print(f"kernel RAM {phys_base:#x}..{phys_base + mem_size:#x}  virt_base {info['virt_base']}  entry {info['entry']}")
     print(f"cmdline   {a.cmdline}")
     print(f"wrote     {a.out} ({os.path.getsize(a.out)} bytes), sha256 {hashlib.sha256(open(a.out, 'rb').read()).hexdigest()}")
