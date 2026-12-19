@@ -29,6 +29,12 @@
 #define PAGE_16K		0x4000UL
 #define PAYLOAD_SCAN		0x40000UL	/* bytes searched for the magic at the start of the ramdisk */
 
+/* The layout LK was measured with: loader image, DTB and ramdisk. Other LK builds put all three at the same
+ * distance from each other but at a different base (seen: +0x30000000), so only these offsets are fixed. */
+#define LK_IMG_REF		0x10080000UL
+#define LK_DTB_OFF		(0x13400000UL - LK_IMG_REF)
+#define LK_RD_OFF		(0x13600000UL - LK_IMG_REF)
+
 /* The only RAM window we hand to xnu: LK keeps its own data above 0x84a00000, modem etc. beyond */
 #define RAM_LO			0x10000000UL
 #define RAM_HI			0x84a00000UL
@@ -193,12 +199,17 @@ void loader_main(uint64_t dtb, uint64_t img)
 	ps(" EL="); px((rsr("currentel") >> 2) & 3, 1);
 	ps(" MPIDR="); px(rsr("mpidr_el1") & 0xffffff, 6); pe(WHITE);
 
+	if (img != LK_IMG_REF) {
+		ps("note: LK base differs from the measured one by "); px(img - LK_IMG_REF, 9); pe(YELLOW);
+	}
+
 	stage = "find ramdisk";
 	if (!fdt_chosen_addr((const uint8_t *)dtb, "linux,initrd-start", &rd_start) ||
 	    !fdt_chosen_addr((const uint8_t *)dtb, "linux,initrd-end", &rd_end)) {
-		rd_start = 0x13600000UL;	/* where LK put it in the measured runs */
+		/* Same distance from the loader image as in the measured runs, wherever LK put the image */
+		rd_start = img + LK_RD_OFF;
 		rd_end = rd_start + PAYLOAD_SCAN;
-		ps("no initrd in /chosen, trying 13600000"); pe(YELLOW);
+		ps("no initrd in /chosen, trying "); px(rd_start, 9); pe(YELLOW);
 	}
 	ps("ramdisk "); px(rd_start, 9); ps(" - "); px(rd_end, 9);
 	ps(" ("); px((rd_end - rd_start) >> 10, 6); ps(" KiB)"); pe(WHITE);
@@ -227,10 +238,14 @@ void loader_main(uint64_t dtb, uint64_t img)
 	stage = "check layout";
 	if (p->phys_base < RAM_LO || p->phys_base + p->mem_size > RAM_HI || (p->phys_base & 0x1fffff))
 		fail("kernel RAM outside 10000000-849fffff or not 2 MiB aligned");
-	if (rd_end > p->phys_base && rd_start < p->phys_base + p->mem_size)
-		fail("ramdisk overlaps kernel memory");
-	if ((img + 0x10000) > p->phys_base && img < p->phys_base + p->mem_size)
-		fail("loader image overlaps kernel memory");
+	if (rd_end > p->phys_base && rd_start < p->phys_base + p->mem_size) {
+		ps("ramdisk "); px(rd_start, 9); ps(" kernel RAM "); px(p->phys_base, 9); ps(" - "); px(p->phys_base + p->mem_size, 9); pe(WHITE);
+		fail("ramdisk overlaps kernel memory (repack with --phys-base/--mem-size)");
+	}
+	if ((img + 0x10000) > p->phys_base && img < p->phys_base + p->mem_size) {
+		ps("loader "); px(img, 9); ps(" kernel RAM "); px(p->phys_base, 9); ps(" - "); px(p->phys_base + p->mem_size, 9); pe(WHITE);
+		fail("loader image overlaps kernel memory (repack with --phys-base/--mem-size)");
+	}
 
 	stage = "copy segments";
 	ps("copying kernel..."); pe(YELLOW);
