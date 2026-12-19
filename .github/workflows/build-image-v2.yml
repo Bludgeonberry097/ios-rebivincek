@@ -475,7 +475,7 @@ jobs:
           for t in ld.lld llvm-objcopy llvm-readelf; do
             command -v "$t" >/dev/null || sudo ln -sf "$(ls /usr/bin/${t}-* | sort -V | tail -1)" "/usr/local/bin/$t"
           done
-          bash vince/shim/build.sh vince/shim/out
+          bash vince/shim/build.sh
           test -s vince/shim/out/loader.Image
           sha256sum vince/shim/out/loader.Image
 
