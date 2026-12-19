@@ -167,3 +167,18 @@ jobs:
           name: xnu-kernel
           path: out/
           if-no-files-found: warn
+
+      - name: Release (tag by date) and start build-image-v2
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -s out/kernel.development.sweet
+          TAG="xnu-$(date -u +%Y%m%d-%H%M)"
+          (cd out && zip -j ../xnu-kernel.zip kernel.* SHA256SUMS)
+          gh release create "$TAG" xnu-kernel.zip \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --notes "xnu build from $GITHUB_SHA"
+          gh workflow run build-image-v2.yml --ref "$GITHUB_REF_NAME" -f tag_name="$TAG"
