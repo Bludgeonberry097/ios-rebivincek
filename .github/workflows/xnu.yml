@@ -177,8 +177,10 @@ jobs:
           test -s out/kernel.development.sweet
           TAG="xnu-$(date -u +%Y%m%d-%H%M)"
           (cd out && zip -j ../xnu-kernel.zip kernel.* SHA256SUMS)
-          gh release create "$TAG" xnu-kernel.zip \
+          zip -0 xnu-buildtree.zip buildtree.tgz
+          gh release create "$TAG" xnu-kernel.zip xnu-buildtree.zip \
             --target "$GITHUB_SHA" \
             --title "$TAG" \
             --notes "xnu build from $GITHUB_SHA"
-          gh workflow run build-image-v2.yml --ref "$GITHUB_REF_NAME" -f tag_name="$TAG"
+          gh workflow run build-image-v2.yml --ref "$GITHUB_REF_NAME" \
+            -f tag_name="$TAG" -f keep_source_zips=true
