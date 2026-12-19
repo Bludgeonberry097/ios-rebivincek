@@ -734,7 +734,7 @@ jobs:
           ## Flash and boot
 
           ```bash
-          fastboot flash -S 512M userdata ios16-root.simg
+          fastboot flash userdata ios16-root.simg
           fastboot boot vince-xnu.img
           ```
 
