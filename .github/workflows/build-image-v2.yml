@@ -1,0 +1,967 @@
+name: build-image-v2
+
+on:
+  release:
+    types: [published]
+
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag containing xnu-kernel.zip'
+        required: true
+        type: string
+      lk_ramdisk_pa:
+        description: 'Where LK puts the ramdisk (empty = packer default)'
+        required: false
+        default: ''
+        type: string
+      phys_base:
+        description: 'Start of the RAM given to xnu, 2 MiB aligned (empty = packer default)'
+        required: false
+        default: ''
+        type: string
+      mem_size:
+        description: 'Size of the RAM given to xnu (empty = packer default)'
+        required: false
+        default: ''
+        type: string
+      keep_source_zips:
+        description: 'Keep xnu-kernel.zip / xnu-buildtree.zip in the release (default: delete them at the end)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: read
+
+env:
+  IPSW_DEVICE: 'iPhone10,3'
+  IPSW_VERSION: '16.7'
+
+jobs:
+  build-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    steps:
+
+      # ==========================================
+      # 1. Checkout repository
+      # ==========================================
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag_name || github.ref }}
+
+      # ==========================================
+      # 2. SlimHub cleanup
+      # ==========================================
+
+      - name: Disk space before cleanup
+        run: |
+          echo "Disk before SlimHub:"
+          df -h /
+
+      - name: SlimHub cleanup
+        uses: rokibhasansagar/slimhub_actions@main
+        with:
+          retain: "vcs,nodejs_npm,toolcache_node"
+
+      - name: Verify cleaned runner
+        run: |
+          set -e
+
+          echo "Disk after SlimHub:"
+          df -h /
+
+          echo "Available tools:"
+          command -v git
+          command -v gh
+
+          git --version
+          gh --version
+
+          echo "Runner:"
+          uname -a
+
+      # ==========================================
+      # 3. Install ALL Linux dependencies
+      # ==========================================
+
+      - name: Install Linux dependencies
+        run: |
+          set -euo pipefail
+
+          sudo apt-get update
+
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            build-essential \
+            gcc \
+            g++ \
+            make \
+            cmake \
+            ninja-build \
+            pkg-config \
+            git \
+            curl \
+            wget \
+            jq \
+            unzip \
+            zip \
+            tar \
+            gzip \
+            xz-utils \
+            cpio \
+            rsync \
+            fuse3 \
+            libfuse3-dev \
+            libattr1-dev \
+            zlib1g-dev \
+            libbz2-dev \
+            liblzma-dev \
+            libssl-dev \
+            hfsprogs \
+            hfsutils \
+            python3 \
+            python3-pip \
+            python3-venv \
+            kmod \
+            util-linux
+
+          echo "Installed dependency versions:"
+
+          gcc --version
+          cmake --version
+          python3 --version
+          git --version
+          gh --version
+
+          echo "Filesystem tools:"
+
+          command -v fsck.hfsplus
+          command -v mkfs.hfsplus || true
+
+          echo "Disk after dependencies:"
+          df -h /
+
+      # ==========================================
+      # 4. Build APFS-FUSE
+      # ==========================================
+
+      - name: Build and install apfs-fuse
+        run: |
+          set -euo pipefail
+
+          git clone --depth 1 \
+            --recurse-submodules \
+            https://github.com/sgan81/apfs-fuse.git \
+            /tmp/apfs-fuse
+
+          echo "Configuring apfs-fuse..."
+
+          cmake \
+            -S /tmp/apfs-fuse \
+            -B /tmp/apfs-fuse/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DUSE_FUSE3=ON
+
+          echo "Building apfs-fuse..."
+
+          cmake --build /tmp/apfs-fuse/build \
+            --parallel 2
+
+          echo "Installing apfs-fuse..."
+
+          sudo cmake --install /tmp/apfs-fuse/build
+
+          sudo ldconfig
+
+          command -v apfs-fuse
+
+          echo "APFS-FUSE ready."
+
+      # ==========================================
+      # 5. Install ipsw
+      # ==========================================
+
+      - name: Install ipsw
+        run: |
+          set -euo pipefail
+
+          # Pin a known published release.
+          # Do not query api.github.com/releases/latest:
+          # the previous request returned HTTP 403.
+
+          IPSW_CLI_VERSION="3.1.761"
+          IPSW_TAG="v${IPSW_CLI_VERSION}"
+
+          IPSW_ARCHIVE="/tmp/ipsw-linux.tar.gz"
+          IPSW_EXTRACT="/tmp/ipsw-extract"
+
+          IPSW_URL="https://github.com/blacktop/ipsw/releases/download/${IPSW_TAG}/ipsw_${IPSW_CLI_VERSION}_linux_x86_64.tar.gz"
+
+          echo "Installing ipsw ${IPSW_TAG}"
+          echo "Download URL: ${IPSW_URL}"
+
+          curl --fail --location \
+            --retry 3 \
+            --retry-all-errors \
+            --retry-delay 3 \
+            "$IPSW_URL" \
+            --output "$IPSW_ARCHIVE"
+
+          test -s "$IPSW_ARCHIVE"
+
+          mkdir -p "$IPSW_EXTRACT"
+
+          tar -xzf "$IPSW_ARCHIVE" \
+            -C "$IPSW_EXTRACT"
+
+          IPSW_BIN=$(find "$IPSW_EXTRACT" \
+            -type f \
+            -name ipsw \
+            -print -quit)
+
+          if [ -z "$IPSW_BIN" ]; then
+            echo "::error::ipsw executable not found"
+
+            find "$IPSW_EXTRACT" \
+              -maxdepth 4 \
+              -type f \
+              -print
+
+            exit 1
+          fi
+
+          sudo install -m755 \
+            "$IPSW_BIN" \
+            /usr/local/bin/ipsw
+
+          ipsw version
+
+          echo "ipsw installation successful."
+
+      # ==========================================
+      # 6. Build simg2img / img2simg
+      # ==========================================
+
+      - name: Build Android sparse image utilities
+        run: |
+          set -euo pipefail
+
+          git clone --depth 1 \
+            https://github.com/anestisb/android-simg2img.git \
+            /tmp/simg2img
+
+          make -C /tmp/simg2img \
+            img2simg \
+            simg2img
+
+          sudo install -m755 \
+            /tmp/simg2img/img2simg \
+            /tmp/simg2img/simg2img \
+            /usr/local/bin/
+
+          command -v img2simg
+          command -v simg2img
+
+          echo "Sparse image tools ready."
+
+      # ==========================================
+      # 7. Check required dependencies
+      # ==========================================
+
+      - name: Verify build environment
+        run: |
+          set -euo pipefail
+
+          for tool in \
+            git gh ipsw \
+            apfs-fuse \
+            img2simg simg2img \
+            rsync \
+            fsck.hfsplus \
+            python3
+          do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "::error::Missing dependency: $tool"
+              exit 1
+            fi
+          done
+
+          echo "All required commands are available."
+
+          df -h /
+
+      # ==========================================
+      # 8. Resolve Release tag
+      # ==========================================
+
+      - name: Resolve release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag_name }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$TAG" ]; then
+            echo "::error::Release tag is empty"
+            exit 1
+          fi
+
+          gh release view "$TAG" \
+            --repo "$GITHUB_REPOSITORY" >/dev/null
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          echo "Building release: $TAG"
+
+      # ==========================================
+      # 9. Download xnu-kernel.zip
+      # ==========================================
+
+      - name: Download XNU kernel archive
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p out/input out/kernel
+
+          echo "Downloading xnu-kernel.zip..."
+
+          # xnu-buildtree.zip is NOT downloaded.
+          # It is reserved for analysis.
+
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "xnu-kernel.zip" \
+            --dir out/input/ \
+            --clobber
+
+          test -s out/input/xnu-kernel.zip
+
+          echo "Downloaded:"
+          ls -lh out/input/xnu-kernel.zip
+
+          # Extract kernel archive.
+
+          unzip -o \
+            out/input/xnu-kernel.zip \
+            -d out/kernel/
+
+          echo "Archive contents:"
+          find out/kernel -maxdepth 5 -print
+
+          KERNEL_PATH=$(find out/kernel \
+            -name 'kernel.development.sweet' \
+            -print -quit)
+
+          if [ -z "$KERNEL_PATH" ]; then
+            echo "::error::kernel.development.sweet not found"
+            exit 1
+          fi
+
+          if [ ! -s "$KERNEL_PATH" ]; then
+            echo "::error::Kernel is empty or invalid"
+            exit 1
+          fi
+
+          KERNEL_PATH="$GITHUB_WORKSPACE/$KERNEL_PATH"
+
+          echo "KERNEL_PATH=$KERNEL_PATH" >> "$GITHUB_ENV"
+
+          echo "Selected XNU kernel:"
+          ls -lh "$KERNEL_PATH"
+
+      # ==========================================
+      # 10. Download IPSW
+      # ==========================================
+
+      - name: Download IPSW
+        run: |
+          set -euo pipefail
+
+          mkdir -p research/ipsw-x
+
+          echo "Downloading official IPSW..."
+          echo "Device: $IPSW_DEVICE"
+          echo "iOS: $IPSW_VERSION"
+
+          ipsw download ipsw \
+            --device "$IPSW_DEVICE" \
+            --version "$IPSW_VERSION" \
+            -o research/ipsw-x/
+
+          IPSW_FILE=$(find research/ipsw-x \
+            -maxdepth 1 \
+            -type f \
+            -name '*.ipsw' \
+            -print -quit)
+
+          if [ -z "$IPSW_FILE" ] || [ ! -s "$IPSW_FILE" ]; then
+            echo "::error::IPSW download failed"
+            exit 1
+          fi
+
+          echo "IPSW_FILE=$IPSW_FILE" >> "$GITHUB_ENV"
+
+          ls -lh "$IPSW_FILE"
+
+      # ==========================================
+      # 11. Extract Apple DeviceTree
+      # ==========================================
+
+      - name: Extract Apple DeviceTree
+        run: |
+          set -euo pipefail
+
+          rm -rf research/ipsw-x/adt
+
+          mkdir -p research/ipsw-x/adt
+
+          echo "Extracting DeviceTree..."
+
+          ipsw extract --dtree \
+            "$IPSW_FILE" \
+            -o research/ipsw-x/adt/
+
+          # ipsw creates nested directories:
+          # 20H19__iPhone10,3_6/Firmware/all_flash/
+
+          DTREE_PATH=$(find research/ipsw-x/adt \
+            -type f \
+            -name 'DeviceTree.d22ap.im4p' \
+            -print -quit)
+
+          if [ -z "$DTREE_PATH" ]; then
+            echo "::error::DeviceTree.d22ap.im4p not found"
+
+            find research/ipsw-x/adt \
+              -type f \
+              -name 'DeviceTree*.im4p' \
+              -print
+
+            exit 1
+          fi
+
+          echo "Found Apple DeviceTree:"
+          echo "$DTREE_PATH"
+
+          # Extract Apple ADT payload.
+          # This is not an Android FDT.
+
+          ipsw img4 im4p extract \
+            "$DTREE_PATH" \
+            -o research/ipsw-x/d22ap.adt
+
+          test -s research/ipsw-x/d22ap.adt
+
+          echo "Apple ADT ready:"
+          ls -lh research/ipsw-x/d22ap.adt
+
+      # ==========================================
+      # 12. Build Vince XNU boot image
+      # ==========================================
+
+      - name: Build vince loader from source
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends clang lld llvm
+          for t in ld.lld llvm-objcopy llvm-readelf; do
+            command -v "$t" >/dev/null || sudo ln -sf "$(ls /usr/bin/${t}-* | sort -V | tail -1)" "/usr/local/bin/$t"
+          done
+          bash vince/shim/build.sh vince/shim/out
+          test -s vince/shim/out/loader.Image
+          sha256sum vince/shim/out/loader.Image
+
+      - name: Build vince-xnu.img
+        env:
+          LK_RAMDISK_PA: ${{ inputs.lk_ramdisk_pa }}
+          PHYS_BASE: ${{ inputs.phys_base }}
+          MEM_SIZE: ${{ inputs.mem_size }}
+        run: |
+          set -euo pipefail
+
+          # Optional layout overrides (workflow_dispatch inputs); empty = packer defaults
+          EXTRA=()
+          [ -n "$LK_RAMDISK_PA" ] && EXTRA+=(--lk-ramdisk-pa "$LK_RAMDISK_PA")
+          [ -n "$PHYS_BASE" ] && EXTRA+=(--phys-base "$PHYS_BASE")
+          [ -n "$MEM_SIZE" ] && EXTRA+=(--mem-size "$MEM_SIZE")
+
+          test -s "$KERNEL_PATH"
+          test -s research/ipsw-x/d22ap.adt
+
+          mkdir -p out
+
+          echo "Building Vince boot image..."
+
+          # vince_pack.py automatically reads:
+          # research/ipsw-x/d22ap.adt
+          #
+          # Do NOT pass it as --dtb.
+          # --dtb expects a flattened Android FDT.
+
+          # Current packer does not support --native
+          # or --quiet, so neither is supplied.
+
+          python3 vince/tools/vince_pack.py \
+            "$KERNEL_PATH" \
+            out/vince-xnu.img \
+            --loader vince/shim/out/loader.Image \
+            "${EXTRA[@]}" \
+            --cmdline "debug=0xc serial=3 cpus=8 keepsyms=1 rd=emmcroot0 emmcrw=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1"
+
+          test -s out/vince-xnu.img
+
+          echo "Boot image successfully created:"
+          ls -lh out/vince-xnu.img
+
+          # Apple ADT is no longer needed after packing.
+          rm -rf research/ipsw-x/adt
+          rm -f research/ipsw-x/d22ap.adt
+
+      # ==========================================
+      # 13. Extract iOS DMGs
+      # ==========================================
+
+      - name: Extract iOS DMGs
+        run: |
+          set -euo pipefail
+
+          mkdir -p ipsw-extract
+
+          echo "Inspecting IPSW contents..."
+          ipsw info "$IPSW_FILE"
+
+          extract_dmg() {
+            local kind="$1"
+            local target="$2"
+            local temp_dir="/tmp/ipsw-dmg-${kind}"
+            local source_file
+
+            echo ""
+            echo "Extracting ${kind} -> ${target}..."
+
+            rm -rf "$temp_dir"
+            mkdir -p "$temp_dir"
+
+            ipsw extract "$IPSW_FILE" \
+              --dmg "$kind" \
+              --output "$temp_dir"
+
+            source_file=$(find "$temp_dir" \
+              -type f \
+              -iname '*.dmg' \
+              -print -quit)
+
+            if [ -z "$source_file" ]; then
+              echo "::error::No plain DMG found for type: $kind"
+              echo "Extracted files:"
+              find "$temp_dir" -type f -print
+              exit 1
+            fi
+
+            if [ ! -s "$source_file" ]; then
+              echo "::error::Extracted DMG is empty: $source_file"
+              exit 1
+            fi
+
+            mv "$source_file" "ipsw-extract/$target"
+
+            rm -rf "$temp_dir"
+
+            echo "Created: ipsw-extract/$target"
+            ls -lh "ipsw-extract/$target"
+          }
+
+          # FileSystem -> OS.dmg
+          extract_dmg fs OS.dmg
+
+          # SystemOS -> SYSTEMOS.dmg
+          extract_dmg sys SYSTEMOS.dmg
+
+          # AppOS -> APPOS.dmg
+          extract_dmg app APPOS.dmg
+
+          echo ""
+          echo "Checking extracted images..."
+
+          test -s ipsw-extract/OS.dmg
+          test -s ipsw-extract/SYSTEMOS.dmg
+          test -s ipsw-extract/APPOS.dmg
+
+          echo "OS_DMG=$GITHUB_WORKSPACE/ipsw-extract/OS.dmg" >> "$GITHUB_ENV"
+          echo "SYSTEMOS_DMG=$GITHUB_WORKSPACE/ipsw-extract/SYSTEMOS.dmg" >> "$GITHUB_ENV"
+          echo "APPOS_DMG=$GITHUB_WORKSPACE/ipsw-extract/APPOS.dmg" >> "$GITHUB_ENV"
+
+          echo ""
+          echo "All three DMGs extracted successfully:"
+          ls -lh ipsw-extract/*.dmg
+
+          # Original IPSW is no longer needed.
+
+          sudo rm -f "$IPSW_FILE"
+
+          echo ""
+          echo "Disk after IPSW extraction:"
+          df -h /
+          
+      # ==========================================
+      # 14. Build iOS root filesystem
+      # ==========================================
+
+      - name: Build ios16-root.img
+        run: |
+          set -euo pipefail
+
+          test -s "$OS_DMG"
+          test -s "$SYSTEMOS_DMG"
+          test -s "$APPOS_DMG"
+
+          chmod +x tools/mkiosroot.sh
+
+          echo "Building iOS 16.7 root filesystem..."
+          echo "Using Linux APFS-FUSE and HFS+ tools."
+
+          sudo -E bash tools/mkiosroot.sh \
+            "$OS_DMG" \
+            "$SYSTEMOS_DMG" \
+            "$APPOS_DMG" \
+            ios16-root.img
+
+          test -s ios16-root.img
+
+          echo "Root filesystem created:"
+          ls -lh ios16-root.img
+
+          # DMGs are no longer needed after root creation.
+
+          sudo rm -rf ipsw-extract
+
+          echo "Disk after root filesystem build:"
+          df -h /
+
+      # ==========================================
+      # 15. Check HFS+ and apply root tweaks
+      # ==========================================
+
+      - name: Apply sweet-root-tweaks
+        run: |
+          set -euo pipefail
+
+          test -s ios16-root.img
+
+          sudo modprobe hfsplus || true
+
+          echo "Checking HFS+ filesystem..."
+
+          sudo fsck.hfsplus -fy ios16-root.img || true
+
+          MOUNT_POINT="/mnt/iosroot"
+
+          sudo mkdir -p "$MOUNT_POINT"
+
+          cleanup() {
+            if mountpoint -q "$MOUNT_POINT"; then
+              sudo umount "$MOUNT_POINT" || true
+            fi
+          }
+
+          trap cleanup EXIT
+
+          echo "Mounting root filesystem..."
+
+          sudo mount \
+            -t hfsplus \
+            -o loop,force \
+            ios16-root.img \
+            "$MOUNT_POINT"
+
+          echo "Mounted filesystem:"
+          mount | grep iosroot
+
+          echo "Applying sweet-root-tweaks..."
+
+          sudo python3 tools/sweet-root-tweaks.py \
+            "$MOUNT_POINT"
+
+          sudo sync
+
+          sudo umount "$MOUNT_POINT"
+
+          trap - EXIT
+
+          echo "Root tweaks completed."
+
+      # ==========================================
+      # 16. Convert to sparse image
+      # ==========================================
+
+      - name: Convert to sparse image
+        run: |
+          set -euo pipefail
+
+          img2simg \
+            ios16-root.img \
+            out/ios16-root.simg
+
+          test -s out/ios16-root.simg
+
+          echo "Sparse root image:"
+          ls -lh out/ios16-root.simg
+
+          # Remove full-size intermediate image.
+
+          rm -f ios16-root.img
+
+      # ==========================================
+      # 17. Generate checksums
+      # ==========================================
+
+      - name: Generate SHA256SUMS
+        working-directory: out
+        run: |
+          set -euo pipefail
+
+          sha256sum \
+            vince-xnu.img \
+            ios16-root.simg \
+            > SHA256SUMS
+
+          echo "Checksums:"
+          cat SHA256SUMS
+
+      # ==========================================
+      # 18. Upload final Actions artifact
+      # not upload out/ios16-root.simg
+      # ==========================================
+
+      - name: Upload final image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vince-images
+          path: |
+            out/vince-xnu.img
+            out/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+      # ==========================================
+      # 19. Update Release notes
+      # ==========================================
+
+      - name: Update release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          NOTES=$(cat <<'EOF'
+          # Vince XNU Release
+
+          Experimental XNU and iOS 16.7 port
+          for Xiaomi Redmi 5 Plus (vince).
+
+          ## Images
+
+          - `vince-xnu.img` — XNU boot image.
+          - `ios16-root.simg.part-000`, `-001`, ... — iOS 16.7 sparse root
+            filesystem, split because of GitHub's 2 GiB asset limit.
+            Join the parts before flashing (see below).
+          - `join-rootfs.sh` / `join-rootfs.bat` — join the parts and check the SHA-256.
+          - `SHA256SUMS` — SHA-256 checksums.
+
+          ## Join the RootFS parts
+
+          Download all `ios16-root.simg.part-*`, `SHA256SUMS` and the join script
+          into one folder, then run one of:
+
+          ```bash
+          sh join-rootfs.sh      # Linux, macOS, Git Bash
+          ```
+
+          ```bat
+          join-rootfs.bat        :: Windows cmd
+          ```
+
+          The parts are joined in order; the result is `ios16-root.simg`.
+
+          ## Flash and boot
+
+          ```bash
+          fastboot flash -S 512M userdata ios16-root.simg
+          fastboot boot vince-xnu.img
+          ```
+
+          ## Requirements
+
+          - Xiaomi Redmi 5 Plus (vince).
+          - Unlocked bootloader.
+          - Compatible fastboot environment.
+
+          ## Warning
+
+          Experimental development build.
+          Back up your data before flashing.
+          EOF
+          )
+
+          gh release edit "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --notes "$NOTES"
+
+      # ==========================================
+      # 20. Split RootFS and upload final Release assets
+      # ==========================================
+
+      - name: Split RootFS for GitHub Release
+        run: |
+          set -euo pipefail
+
+          ROOTFS="out/ios16-root.simg"
+          RELEASE_DIR="release-assets"
+
+          test -s "$ROOTFS"
+          test -s out/vince-xnu.img
+          test -s out/SHA256SUMS
+
+          rm -rf "$RELEASE_DIR"
+          mkdir -p "$RELEASE_DIR"
+
+          echo "Splitting RootFS into 1900 MiB parts..."
+
+          split \
+            --bytes=1900M \
+            --numeric-suffixes=0 \
+            --suffix-length=3 \
+            "$ROOTFS" \
+            "$RELEASE_DIR/ios16-root.simg.part-"
+
+          echo ""
+          echo "Generated RootFS parts:"
+          ls -lh "$RELEASE_DIR"/ios16-root.simg.part-*
+
+          echo ""
+          echo "Checking individual asset sizes..."
+
+          MAX_SIZE=2147483648
+
+          for part in "$RELEASE_DIR"/ios16-root.simg.part-*; do
+            SIZE=$(stat -c '%s' "$part")
+
+            echo "$(basename "$part"): $SIZE bytes"
+
+            if [ "$SIZE" -ge "$MAX_SIZE" ]; then
+              echo "::error::Release asset exceeds GitHub's 2 GiB limit: $part"
+              exit 1
+            fi
+          done
+
+          cp out/vince-xnu.img "$RELEASE_DIR/"
+          cp out/SHA256SUMS "$RELEASE_DIR/"
+
+          # ---- join helpers (parts are joined in name order) ----
+          EXPECTED=$(awk '$2 ~ /ios16-root\.simg$/ {print $1}' out/SHA256SUMS)
+
+          cat > "$RELEASE_DIR/join-rootfs.sh" <<'JOIN_EOF'
+          #!/bin/sh
+          set -e
+          cd "$(dirname "$0")"
+          cat ios16-root.simg.part-* > ios16-root.simg
+          sha256sum -c --ignore-missing SHA256SUMS
+          JOIN_EOF
+          chmod +x "$RELEASE_DIR/join-rootfs.sh"
+
+          {
+            echo "@echo off"
+            echo "cd /d %~dp0"
+            LIST=""
+            for part in $(ls "$RELEASE_DIR"/ios16-root.simg.part-* | sort); do
+              b=$(basename "$part")
+              if [ -z "$LIST" ]; then LIST="$b"; else LIST="$LIST + $b"; fi
+            done
+            echo "copy /b $LIST ios16-root.simg"
+            echo "certutil -hashfile ios16-root.simg SHA256"
+            echo "echo Expected: $EXPECTED"
+          } | sed 's/$/\r/' > "$RELEASE_DIR/join-rootfs.bat"
+
+          echo ""
+          echo "Final Release assets:"
+          ls -lh "$RELEASE_DIR"
+
+      - name: Upload images to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          test -s release-assets/vince-xnu.img
+          test -s release-assets/SHA256SUMS
+
+          PART_COUNT=$(find release-assets \
+            -maxdepth 1 \
+            -type f \
+            -name 'ios16-root.simg.part-*' \
+            | wc -l)
+
+          if [ "$PART_COUNT" -eq 0 ]; then
+            echo "::error::No RootFS parts found"
+            exit 1
+          fi
+
+          echo "Uploading kernel, RootFS parts and checksums..."
+          echo "RootFS part count: $PART_COUNT"
+
+          gh release upload "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            release-assets/vince-xnu.img \
+            release-assets/ios16-root.simg.part-* \
+            release-assets/join-rootfs.sh \
+            release-assets/join-rootfs.bat \
+            release-assets/SHA256SUMS \
+            --clobber
+
+          echo "Final images uploaded."
+
+      # ==========================================
+      # 21. Remove temporary source ZIPs
+      # ==========================================
+
+      - name: Remove temporary source ZIPs
+        if: ${{ inputs.keep_source_zips != true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          ASSETS=$(gh release view "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --json assets \
+            --jq '.assets[].name')
+
+          for asset in \
+            xnu-kernel.zip \
+            xnu-buildtree.zip
+          do
+            if printf '%s\n' "$ASSETS" | grep -Fxq "$asset"; then
+              echo "Removing temporary asset: $asset"
+
+              gh release delete-asset "$TAG" "$asset" \
+                --repo "$GITHUB_REPOSITORY" \
+                --yes
+            else
+              echo "Temporary asset not found: $asset"
+            fi
+          done
+
+          echo "Final Release contents:"
+          gh release view "$TAG" \
+            --repo "$GITHUB_REPOSITORY"
