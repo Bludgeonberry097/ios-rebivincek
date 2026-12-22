@@ -110,8 +110,19 @@ def build(seed=None):
         ('ranges', u64(0, SOC_BASE, 0x100000000 - SOC_BASE)),
     ], [gic,
         # No hardware: watchdogd checks IODeviceTree:/arm-io/wdt for no-pmu.
-        node('wdt', [ph(), ('no-pmu', u32(1))])])
-    # Deliberately absent: disp0 (SweetFramebuffer drives topaz's MDP), wlan, sweet-ufs.
+        node('wdt', [ph(), ('no-pmu', u32(1))]),
+        # The display nub AppleCLCD (SweetFramebuffer, VINCE branch: the 24 bpp buffer LK left scanned out)
+        # matches by name. IOMobileFramebuffer counts /arm-io children whose device_type is
+        # "display-subsystem"; with none, SpringBoard stops at "failed to find the main CADisplay".
+        # canvas = the iPhone X layout UIKit expects (startVince scales it to the 1080x2160 panel).
+        node('disp0', [
+            ph(),
+            ('device_type', cstr('display-subsystem')),
+            ('compatible', cstr('sweet,display')),
+            ('canvas-width', u32(1125)),
+            ('canvas-height', u32(2436)),
+        ])])
+    # Deliberately absent: wlan, sweet-ufs.
 
     fbcon = node('sweet-fbcon', [
         ph(),
